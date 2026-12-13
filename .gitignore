@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+downloads/
+thumbs/
+backup/
+build/
+dist/
+*.spec
+_lightpanda-*
+_zipverify_*

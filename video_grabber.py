@@ -1,0 +1,1052 @@
+# -*- coding: utf-8 -*-
+"""
+通用网页视频识别与批量下载工具
+- 调用本地 Lightpanda 浏览器渲染并导出 HTML
+- 从 HTML 中识别视频链接（video/source/a/data-*、内联 JSON、裸 URL）
+- 列表勾选后批量下载：统一输出 MP4，文件名取网页标题
+- 扫描时探测封面与时长，界面实时预览
+仅用于下载你有权访问的公开内容。
+"""
+import os
+import re
+import sys
+import json
+import queue
+import ssl
+import shutil
+import hashlib
+import threading
+import subprocess
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from html.parser import HTMLParser
+from urllib.parse import urljoin, urlparse
+import urllib.request
+import urllib.error
+import html as htmlmod
+
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
+
+from PIL import Image, ImageDraw, ImageFont, ImageTk
+try:
+    import imageio_ffmpeg
+except ImportError:
+    imageio_ffmpeg = None
+try:
+    from Crypto.Cipher import AES
+    HAS_AES = True
+except ImportError:
+    HAS_AES = False
+
+# 这类站点的 TLS 证书常常过期/自签，跳过校验（与 Lightpanda 的
+# --insecure-disable-tls-host-verification 行为一致）
+SSL_CTX = ssl.create_default_context()
+SSL_CTX.check_hostname = False
+SSL_CTX.verify_mode = ssl.CERT_NONE
+
+APP_TITLE = "网页识别下载器(v1.0.0)"
+THUMB_MAX = (380, 440)          # 封面缩略图最大尺寸
+COVER_FIT = (400, 460)          # 界面预览框上限（显示时按此比例缩放，支持放大旧缓存）
+THUMB_DIRNAME = "thumbs"        # 缩略图缓存目录
+
+VIDEO_EXT = (".mp4", ".m4v", ".webm", ".mkv", ".avi", ".mov", ".flv",
+             ".wmv", ".mpg", ".mpeg", ".ts", ".m3u8")
+# 性能关键（实测旧写法 26 秒 → 新写法 0.13 秒，200 倍）：
+#   1) 必须以 http(s):// 开头；可选前缀 (?:https?:)?// 会在超长行(78万字符)上
+#      对每个 // 尝试两条分支 → 灾难性回溯。相对路径交给专门的正则处理。
+#   2) 字符类排除引号/反斜杠/空格/尖括号。
+_URL_EXT = r"mp4|m4v|webm|mkv|avi|mov|flv|wmv|mpg|mpeg|ts|m3u8"
+VIDEO_RE = re.compile(
+    r'''https?://[^"'\x27\\ <>]+?\.(?:%s)(?:\?[^"'\x27\\ <>]*)?''' % _URL_EXT,
+    re.IGNORECASE,
+)
+ABS_VIDEO_RE = VIDEO_RE
+UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/122 Safari/537.36"
+# --noconsole 打包后，子进程若不隐藏控制台，Windows 会为每个 ffmpeg/lightpanda
+# 进程弹一个黑框并一闪而过。统一用 CREATE_NO_WINDOW 抑制。
+NO_WIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def app_dir():
+    """EXE 运行时返回所在目录；源码运行时返回脚本目录。"""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(sys.executable)
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def find_lightpanda():
+    base = app_dir()
+    candidates = [
+        os.path.join(base, "lightpanda.exe"),
+        os.path.join(base, "lightpanda-portable-windows-x64", "lightpanda.exe"),
+        os.path.join(base, "Lightpanda", "lightpanda-portable-windows-x64", "lightpanda.exe"),
+        r"D:\GITHUB\Lightpanda\lightpanda-portable-windows-x64\lightpanda.exe",
+        r"D:\GITHUB\Lightpanda\lightpanda.exe",
+    ]
+    for c in candidates:
+        if os.path.isfile(c):
+            return c
+    return None
+
+
+def find_ffmpeg():
+    """优先用工具目录旁的 ffmpeg.exe，其次 imageio-ffmpeg 内置，最后 PATH。"""
+    base = app_dir()
+    for c in (os.path.join(base, "ffmpeg.exe"),
+              os.path.join(base, "ffmpeg", "bin", "ffmpeg.exe")):
+        if os.path.isfile(c):
+            return c
+    if imageio_ffmpeg:
+        try:
+            p = imageio_ffmpeg.get_ffmpeg_exe()
+            if p and os.path.isfile(p):
+                return p
+        except Exception:
+            pass
+    return None
+
+
+def thumbs_dir():
+    d = os.path.join(app_dir(), THUMB_DIRNAME)
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+# ---------------- HTML 解析 / 视频识别 ----------------
+
+class VideoHTMLParser(HTMLParser):
+    ATTRS = ("src", "href", "data-src", "data-video", "data-url", "data-m3u8", "playurl")
+    JSON_ATTRS = ("data-config", "data-config-json", "data-player", "data-aplayer", "data-dplayer")
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.found = []
+        self.json_blobs = []
+
+    def handle_starttag(self, tag, attrs):
+        d = dict(attrs)
+        typ = (d.get("type") or "").lower()
+        for a in self.ATTRS:
+            v = d.get(a)
+            if not v:
+                continue
+            low = v.lower().split("?")[0]
+            if low.endswith(VIDEO_EXT) or "video" in typ or "mpegurl" in typ:
+                self.found.append(v)
+        for a in self.JSON_ATTRS:
+            v = d.get(a)
+            if v and ("m3u8" in v.lower() or ".mp4" in v.lower() or '"video"' in v.lower()):
+                self.json_blobs.append(v)
+
+
+# 播放器配置里表示"备用/转码流"的 key。同一视频常有 video + video_h265 两条流，
+# 它们 hash 不同但内容相同，必须排除备用流，否则一个视频会被识别成两条。
+BACKUP_STREAM_RE = re.compile(r"h265|hevc|backup|备用|低清|low", re.I)
+URL_KEYS = ("url", "src", "playurl", "video_url", "file")
+
+
+def walk_json_for_videos(obj, out, excluded=None, backup=False):
+    """递归收集视频 URL；h265/hevc 等备用流放入 excluded 而非 out。"""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            kl = str(k).lower()
+            child_backup = backup or bool(BACKUP_STREAM_RE.search(kl))
+            if isinstance(v, str):
+                if kl in URL_KEYS and is_video_url(v):
+                    if child_backup and excluded is not None:
+                        excluded.append(v)
+                    else:
+                        out.append(v)
+            else:
+                walk_json_for_videos(v, out, excluded, child_backup)
+    elif isinstance(obj, list):
+        for it in obj:
+            walk_json_for_videos(it, out, excluded, backup)
+
+
+def is_video_url(url):
+    return urlparse(url).path.lower().endswith(VIDEO_EXT)
+
+
+def extract_videos(html, base_url):
+    """从 HTML 提取视频 URL，返回去重后的列表（已排除 h265/hevc 备用流）。"""
+    out = []
+    excluded = []          # 备用流 URL（清洗后的形式）
+    raw_main = []          # 播放器 JSON 里的主流 URL（清洗后）
+    raw_from_attrs = []    # 标签属性里的 URL
+
+    def clean(u):
+        for _ in range(3):
+            new = htmlmod.unescape(u)
+            if new == u:
+                break
+            u = new
+        u = u.strip().replace("\\/", "/").replace("\\u002F", "/")
+        for boundary in ("&quot;", '"', "'", "<", "\\", "}", ",", " "):
+            pos = u.find(boundary)
+            if pos != -1:
+                u = u[:pos]
+        return u.rstrip("&?,")
+
+    def add_cleaned(u):
+        """u 已是 clean() 后的字符串。"""
+        if not u or u in excluded or any(x and x in u for x in excluded):
+            return
+        if u.startswith("//"):
+            u = "https:" + u
+        elif not re.match(r"^https?://", u, re.I):
+            u = urljoin(base_url, u)
+        if is_video_url(u) and u not in out:
+            out.append(u)
+
+    def add(u):
+        if u:
+            add_cleaned(clean(u))
+
+    parser = VideoHTMLParser()
+    try:
+        parser.feed(html)
+    except Exception:
+        pass
+    for u in parser.found:
+        raw_from_attrs.append(clean(u))
+    # 先解析所有播放器 JSON：主流进 raw_main，h265/hevc 备用流进 excluded
+    for blob in parser.json_blobs:
+        cleaned = htmlmod.unescape(blob).replace("\\/", "/").replace("\\u002F", "/")
+        try:
+            cfg = json.loads(cleaned)
+            found, backup = [], []
+            walk_json_for_videos(cfg, found, excluded=backup)
+            raw_main.extend(clean(u) for u in found)
+            excluded.extend(clean(u) for u in backup)
+        except Exception:
+            for m in ABS_VIDEO_RE.findall(cleaned):
+                raw_main.append(clean(m))
+    excluded = [x for x in excluded if x]
+    # 统一加入：主流优先，其次标签属性，最后正则兜底；全部经过备用流过滤
+    for u in raw_main:
+        add_cleaned(u)
+    for u in raw_from_attrs:
+        add_cleaned(u)
+    for m in VIDEO_RE.findall(html):
+        add(m)
+    for m in re.findall(r"""["']([^"'\s]+?\.(?:mp4|m4v|webm|mkv|avi|mov|flv|ts|m3u8)(?:\?[^"'\s]*)?)["']""", html, re.I):
+        add(m)
+    if "\\u002F" in html or "\\/" in html:
+        decoded = html.replace("\\u002F", "/").replace("\\/", "/")
+        for m in ABS_VIDEO_RE.findall(decoded):
+            add(m)
+    return out
+
+
+def extract_page_meta(html_text):
+    """提取网页标题（用于文件名）与 og:image（封面兜底）。"""
+    title = ""
+    m = re.search(r"<title[^>]*>(.*?)</title>", html_text, re.I | re.S)
+    if m:
+        title = htmlmod.unescape(re.sub(r"\s+", " ", m.group(1))).strip()
+    og = None
+    m = re.search(r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)', html_text, re.I)
+    if not m:
+        m = re.search(r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:image["\']', html_text, re.I)
+    if m:
+        og = htmlmod.unescape(m.group(1))
+    return title, og
+
+
+def fetch_html(lp_path, url, timeout=90):
+    cmd = [lp_path, "fetch", url, "--dump", "html",
+           "--insecure-disable-tls-host-verification"]
+    try:
+        proc = subprocess.run(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=timeout, creationflags=NO_WIN,
+        )
+        return proc.stdout.decode("utf-8", "replace"), proc.stderr.decode("utf-8", "replace")
+    except subprocess.TimeoutExpired:
+        return "", "TIMEOUT"
+    except Exception as e:
+        return "", str(e)
+
+
+def refresh_video_url(source_page, old_url, lp_path=None):
+    html = ""
+    if lp_path and os.path.isfile(lp_path):
+        html, _ = fetch_html(lp_path, source_page, timeout=120)
+    if not html:
+        try:
+            req = urllib.request.Request(source_page, headers={"User-Agent": UA})
+            html = urllib.request.urlopen(req, timeout=60, context=SSL_CTX).read().decode("utf-8", "replace")
+        except Exception:
+            return None
+    fresh = extract_videos(html, source_page)
+    def pathkey(u):
+        p = urlparse(u)
+        return (p.netloc, p.path)
+    old_key = pathkey(old_url)
+    for u in fresh:
+        if pathkey(u) == old_key:
+            return u
+    if old_url.lower().split("?")[0].endswith(".m3u8"):
+        for u in fresh:
+            if u.lower().split("?")[0].endswith(".m3u8") and "h265" not in u.lower():
+                return u
+    return fresh[0] if fresh else None
+
+
+# ---------------- 下载核心 ----------------
+
+def _get_bytes(u, referer, timeout=60, retries=2):
+    last = None
+    for _ in range(retries + 1):
+        try:
+            req = urllib.request.Request(u, headers={"User-Agent": UA, "Referer": referer})
+            with urllib.request.urlopen(req, timeout=timeout, context=SSL_CTX) as r:
+                return r.read()
+        except Exception as e:
+            last = e
+    raise last
+
+
+def _parse_key(manifest, m3u8_url, referer):
+    km = re.search(r"#EXT-X-KEY:([^\n]+)", manifest)
+    if not km:
+        return None, None, "NONE"
+    line = km.group(1)
+    mm = re.search(r"METHOD=([\w-]+)", line)
+    method = mm.group(1) if mm else "NONE"
+    if method == "NONE":
+        return None, None, "NONE"
+    if method != "AES-128":
+        raise RuntimeError("不支持的加密方式: " + method)
+    uri_m = re.search(r'URI="([^"]+)"', line)
+    if not uri_m:
+        raise RuntimeError("EXT-X-KEY 缺少 URI")
+    key = _get_bytes(urljoin(m3u8_url, uri_m.group(1)), referer)
+    if len(key) not in (16, 24, 32):
+        raise RuntimeError(f"密钥长度异常: {len(key)} bytes")
+    iv = None
+    iv_m = re.search(r"IV=0x([0-9a-fA-F]+)", line)
+    if iv_m:
+        try:
+            iv = bytes.fromhex(iv_m.group(1))
+        except ValueError:
+            iv = None
+    return key, iv, method
+
+
+def _manifest(url, referer):
+    """拉取 m3u8 文本，处理 master/nested playlist。返回 (manifest文本, 有效url)。"""
+    man = _get_bytes(url, referer).decode("utf-8", "replace")
+    nc = [ln.strip() for ln in man.splitlines() if ln.strip() and not ln.startswith("#")]
+    if nc and all(ln.lower().split("?")[0].endswith(".m3u8") for ln in nc):
+        child = urljoin(url, nc[0])
+        man = _get_bytes(child, referer).decode("utf-8", "replace")
+        url = child
+    return man, url
+
+
+def _decrypt(data, method, key, iv, media_seq, idx):
+    if method != "AES-128":
+        return data
+    civ = iv if iv is not None else (media_seq + idx).to_bytes(16, "big")
+    data = AES.new(key, AES.MODE_CBC, civ).decrypt(data)
+    if data:
+        pad = data[-1]
+        if 1 <= pad <= 16 and data[-pad:] == bytes([pad]) * pad:
+            data = data[:-pad]
+    return data
+
+
+def download_m3u8(url, dest, referer, msg_q, stop_evt):
+    """下载合并 m3u8，支持 AES-128 解密与 fMP4。返回中间文件路径。"""
+    manifest, url = _manifest(url, referer)
+    key, iv, method = _parse_key(manifest, url, referer)
+    if method == "AES-128" and not HAS_AES:
+        raise RuntimeError("该视频为 AES-128 加密，但未安装 pycryptodome")
+
+    segs = [ln.strip() for ln in manifest.splitlines()
+            if ln.strip() and not ln.startswith("#")]
+    if not segs:
+        raise RuntimeError("m3u8 中没有可下载分片")
+
+    map_m = re.search(r"#EXT-X-MAP:([^\n]+)", manifest)
+    is_fmp4 = bool(map_m) and any(".m4s" in s.lower() for s in segs[:3])
+    out = (dest if dest.lower().endswith(".mp4") else os.path.splitext(dest)[0] + ".mp4") \
+        if is_fmp4 else (dest if dest.lower().endswith(".ts") else os.path.splitext(dest)[0] + ".ts")
+
+    seq_m = re.search(r"#EXT-X-MEDIA-SEQUENCE:(\d+)", manifest)
+    media_seq = int(seq_m.group(1)) if seq_m else 0
+    total = len(segs)
+    msg_q.put(("progress", 0, total))
+
+    with open(out, "wb") as f:
+        if is_fmp4:
+            uri_m = re.search(r'URI="([^"]+)"', map_m.group(1))
+            if uri_m:
+                init = _get_bytes(urljoin(url, uri_m.group(1)), referer)
+                if "METHOD=AES-128" in map_m.group(1):
+                    init = _decrypt(init, method, key, iv, media_seq, 0)
+                f.write(init)
+        for i, seg in enumerate(segs):
+            if stop_evt.is_set():
+                raise RuntimeError("已取消")
+            data = _get_bytes(urljoin(url, seg), referer)
+            f.write(_decrypt(data, method, key, iv, media_seq, i))
+            msg_q.put(("progress", i + 1, total))
+    return out
+
+
+def download_direct(url, dest, referer, msg_q, stop_evt):
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Referer": referer})
+    with urllib.request.urlopen(req, timeout=60, context=SSL_CTX) as resp, open(dest, "wb") as f:
+        total = int(resp.headers.get("Content-Length") or 0)
+        done = 0
+        while True:
+            if stop_evt.is_set():
+                raise RuntimeError("已取消")
+            chunk = resp.read(262144)
+            if not chunk:
+                break
+            f.write(chunk)
+            done += len(chunk)
+            if total:
+                msg_q.put(("progress", done, total))
+
+
+def convert_to_mp4(src, final, ff):
+    """把中间文件统一封装为 MP4（尽量无损 stream copy）。"""
+    if not ff:
+        if src.lower().endswith(".mp4"):
+            if os.path.abspath(src) != os.path.abspath(final):
+                shutil.move(src, final)
+            return final
+        raise RuntimeError("未找到 ffmpeg，无法转换为 MP4")
+    if os.path.abspath(src) == os.path.abspath(final):
+        return final
+    # 先尝试无损封装（TS/H264/AAC 适用）
+    r = subprocess.run(
+        [ff, "-y", "-i", src, "-c", "copy", "-bsf:a", "aac_adtstoasc",
+         "-movflags", "+faststart", final],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=900,
+        creationflags=NO_WIN,
+    )
+    ok = r.returncode == 0 and os.path.exists(final) and os.path.getsize(final) > 0
+    if not ok:
+        # 编码不兼容时重编码
+        if os.path.exists(final):
+            os.remove(final)
+        r = subprocess.run(
+            [ff, "-y", "-i", src, "-c:v", "libx264", "-preset", "veryfast",
+             "-c:a", "aac", "-movflags", "+faststart", final],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1800,
+            creationflags=NO_WIN,
+        )
+        if r.returncode != 0 or not os.path.exists(final) or os.path.getsize(final) == 0:
+            raise RuntimeError("ffmpeg 转换为 MP4 失败")
+    if os.path.abspath(src) != os.path.abspath(final):
+        try:
+            os.remove(src)
+        except OSError:
+            pass
+    return final
+
+
+# ---------------- 封面 / 时长探测 ----------------
+
+def fmt_duration(sec):
+    sec = int(sec or 0)
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+
+def make_thumb(frame_path, duration, out_path):
+    """缩放封面并在右下角叠加时长，返回输出路径。"""
+    im = Image.open(frame_path).convert("RGB")
+    im.thumbnail(THUMB_MAX)
+    draw = ImageDraw.Draw(im)
+    text = fmt_duration(duration) if duration else "--:--"
+    fs = max(20, int(im.width / 13))   # 字号随封面尺寸放大
+    try:
+        font = ImageFont.truetype("arial.ttf", fs)
+    except Exception:
+        try:
+            font = ImageFont.truetype("C:/Windows/Fonts/arial.ttf", fs)
+        except Exception:
+            font = ImageFont.load_default()
+    try:
+        bb = draw.textbbox((0, 0), text, font=font)
+        tw, th = bb[2] - bb[0], bb[3] - bb[1]
+    except Exception:
+        tw, th = len(text) * 11, 20
+    x, y = im.width - tw - 14, im.height - th - 12
+    draw.rounded_rectangle([x - 7, y - 5, im.width - 3, im.height - 2], radius=5, fill=(0, 0, 0))
+    draw.text((x, y), text, fill=(255, 255, 255), font=font)
+    im.save(out_path, "JPEG", quality=85)
+    return out_path
+
+
+def probe_video(url, source, og_image, tag, msg_q=None):
+    """探测单个视频的时长与封面。返回 (duration秒, 缩略图路径)。"""
+    dur = 0
+    thumb = None
+    ff = find_ffmpeg()
+    td = thumbs_dir()
+    raw_f = frame_f = None
+    try:
+        is_m3u8 = url.lower().split("?")[0].endswith(".m3u8")
+        if is_m3u8:
+            man, u2 = _manifest(url, source)
+            durs = [float(x) for x in re.findall(r"#EXTINF:([\d.]+)", man)]
+            dur = int(sum(durs))
+            key, iv, method = _parse_key(man, u2, source)
+            segs = [ln.strip() for ln in man.splitlines()
+                    if ln.strip() and not ln.startswith("#")]
+            if segs and ff and (method == "NONE" or HAS_AES):
+                data = _get_bytes(urljoin(u2, segs[0]), source, timeout=40)
+                map_m = re.search(r"#EXT-X-MAP:([^\n]+)", man)
+                is_fmp4 = bool(map_m) and any(".m4s" in s.lower() for s in segs[:3])
+                if is_fmp4:
+                    uri_m = re.search(r'URI="([^"]+)"', map_m.group(1))
+                    init = _get_bytes(urljoin(u2, uri_m.group(1)), source, timeout=40)
+                    data = init + data
+                elif method == "AES-128":
+                    seq_m = re.search(r"#EXT-X-MEDIA-SEQUENCE:(\d+)", man)
+                    seq = int(seq_m.group(1)) if seq_m else 0
+                    data = _decrypt(data, method, key, iv, seq, 0)
+                raw_f = os.path.join(td, f"_raw_{tag}.media")
+                with open(raw_f, "wb") as f:
+                    f.write(data)
+                frame_f = os.path.join(td, f"_frame_{tag}.jpg")
+                subprocess.run(
+                    [ff, "-y", "-i", raw_f, "-frames:v", "1", "-q:v", "4", frame_f],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60,
+                    creationflags=NO_WIN,
+                )
+        else:
+            # 直链：ffmpeg 直接从网络截帧并读时长
+            if ff:
+                frame_f = os.path.join(td, f"_frame_{tag}.jpg")
+                subprocess.run(
+                    [ff, "-y", "-ss", "1", "-i", url, "-frames:v", "1", "-q:v", "4", frame_f],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60,
+                    creationflags=NO_WIN,
+                )
+                if not dur:
+                    r = subprocess.run(
+                        [ff, "-i", url], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=45,
+                        creationflags=NO_WIN,
+                    )
+                    m = re.search(r"Duration: (\d+):(\d+):([\d.]+)", r.stderr.decode("utf-8", "replace"))
+                    if m:
+                        dur = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(float(m.group(3)))
+
+        # 封面兜底：截帧失败时用 og:image
+        if (not frame_f or not os.path.isfile(frame_f)) and og_image:
+            try:
+                data = _get_bytes(urljoin(source, og_image), source, timeout=30)
+                frame_f = os.path.join(td, f"_frame_{tag}.img")
+                with open(frame_f, "wb") as f:
+                    f.write(data)
+            except Exception:
+                frame_f = None
+
+        if frame_f and os.path.isfile(frame_f):
+            thumb = os.path.join(td, f"thumb_{tag}.jpg")
+            make_thumb(frame_f, dur, thumb)
+    except Exception:
+        thumb = None
+    finally:
+        for p in (raw_f,):
+            if p:
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+    return dur, thumb
+
+
+def safe_filename_from_title(title, url, index):
+    """用网页标题生成合法文件名（MP4），空标题时退回 URL 文件名。"""
+    base = title.strip() if title else ""
+    base = re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", base)
+    base = re.sub(r"\s+", " ", base).strip(" ._")
+    if not base:
+        base = os.path.splitext(os.path.basename(urlparse(url).path))[0] or "video"
+    base = base[:80]
+    return f"{base}_{index}.mp4"
+
+
+# ---------------- GUI ----------------
+
+class TaggedQueue:
+    """给进度消息打上任务编号，便于并发下载时聚合显示总进度。"""
+    def __init__(self, q, tag):
+        self.q = q
+        self.tag = tag
+
+    def put(self, msg):
+        if msg and msg[0] == "progress":
+            self.q.put(("progress", msg[1], msg[2], self.tag))
+        else:
+            self.q.put(msg)
+
+
+class App:
+    def __init__(self, root):
+        self.root = root
+        root.title(APP_TITLE)
+        # 高度按屏幕自适应：确保底部"选择下载文件夹"区域始终可见，
+        # 不被中间视频列表/封面预览挤出窗口（旧版固定 760 会挤掉第③区）。
+        try:
+            _sh = root.winfo_screenheight()
+            _win_h = max(780, min(_sh - 70, 1000))
+        except Exception:
+            _win_h = 860
+        root.geometry(f"1180x{_win_h}")
+        self.msg_q = queue.Queue()
+        self.scan_stop = threading.Event()
+        self.dl_stop = threading.Event()
+        self._prog_by_task = {}   # 并发下载时各任务的分片进度 {tag: (done, total)}
+        self.items = []           # dict: url, source, title, selected, duration, thumb, tag
+        self.lp_path = find_lightpanda()
+        self.ff_path = find_ffmpeg()
+        self.outdir = tk.StringVar(value=os.path.join(app_dir(), "downloads"))
+        self._cur_thumb = None    # 防止 PhotoImage 被 GC
+        self.clip_watch = False   # 剪贴板自动识别开关
+        self._last_clip = ""      # 上一次读到的剪贴板内容
+        self._build_ui()
+        self.root.after(100, self._drain_queue)
+        self.root.after(800, self._poll_clipboard)
+
+    def _build_ui(self):
+        # ===== 底部状态区：先 pack 贴底，保证状态/进度条始终可见 =====
+        pb = ttk.Frame(self.root, padding=(8, 0, 8, 8))
+        pb.pack(side="bottom", fill="x")
+        self.prog = ttk.Progressbar(pb, mode="determinate")
+        self.prog.pack(fill="x")
+
+        self.status = tk.StringVar(value="就绪")
+        ttk.Label(self.root, textvariable=self.status, anchor="w",
+                  padding=(10, 4)).pack(side="bottom", fill="x")
+
+        # ===== 顶部功能区：下载位置 + 功能按钮 + 总在最前 + 剪贴板监听 =====
+        # 浏览器(lightpanda)与 ffmpeg 路径改为自动查找，界面不再显示选择框。
+        # 仍保留 lp_var/ff_var 两个 StringVar（填自动查到的路径），
+        # 供 start_scan / start_download 直接使用，避免改动核心逻辑。
+        self.lp_var = tk.StringVar(value=self.lp_path or "")
+        self.ff_var = tk.StringVar(value=self.ff_path or "")
+
+        top = ttk.Frame(self.root, padding=(8, 6, 8, 4))
+        top.pack(side="top", fill="x")
+
+        # 第一行：下载位置、并发数、下载/取消按钮
+        row1 = ttk.Frame(top)
+        row1.pack(fill="x")
+        ttk.Label(row1, text="下载到:", font=("Microsoft YaHei UI", 10, "bold")).pack(side="left")
+        ttk.Entry(row1, textvariable=self.outdir, width=46).pack(side="left", padx=4)
+        ttk.Button(row1, text="选择文件夹", command=self.pick_dir).pack(side="left", padx=2)
+        ttk.Label(row1, text="同时下载:", padding=(12, 0, 2, 0)).pack(side="left")
+        try:
+            workers = max(1, min(10, int(os.environ.get("VG_CONCURRENT", "3"))))
+        except ValueError:
+            workers = 3
+        self.concurrent_var = tk.IntVar(value=workers)
+        ttk.Spinbox(row1, from_=1, to=10, width=4, textvariable=self.concurrent_var).pack(side="left")
+        ttk.Label(row1, text="个视频").pack(side="left", padx=(2, 0))
+        self.dl_btn = ttk.Button(row1, text="下载选中项", command=self.start_download)
+        self.dl_btn.pack(side="left", padx=(14, 4))
+        self.cancel_btn = ttk.Button(row1, text="取消下载", command=self.cancel_download, state="disabled")
+        self.cancel_btn.pack(side="left", padx=4)
+
+        # 第二行：总在最前 + 剪贴板监听开关
+        row2 = ttk.Frame(top)
+        row2.pack(fill="x", pady=(6, 0))
+        self.topmost = False
+        self.top_btn = ttk.Button(row2, text="总在最前：关", command=self.toggle_topmost)
+        self.top_btn.pack(side="left")
+        self.clip_btn = ttk.Button(row2, text="剪贴板监听：关", command=self.toggle_clipboard)
+        self.clip_btn.pack(side="left", padx=6)
+        ttk.Label(row2, text="浏览器与 ffmpeg 自动查找；开启剪贴板监听后，复制的网址会自动粘贴到下方网址框",
+                  foreground="#555").pack(side="left", padx=10)
+
+        f1 = ttk.LabelFrame(self.root, text="① 输入网址（每行一个）", padding=8)
+        f1.pack(side="top", fill="x", padx=8, pady=4)
+        self.url_text = tk.Text(f1, height=5, wrap="none")
+        self.url_text.pack(fill="x")
+        btn1 = ttk.Frame(f1)
+        btn1.pack(fill="x", pady=4)
+        ttk.Button(btn1, text="扫描网页视频", command=self.start_scan).pack(side="left")
+        ttk.Button(btn1, text="清空网址", command=lambda: self.url_text.delete("1.0", "end")).pack(side="left", padx=6)
+        ttk.Label(btn1, text="扫描识别封面与时长，下载统一 MP4",
+                  foreground="#555").pack(side="left", padx=10)
+
+        f2 = ttk.LabelFrame(self.root, text="② 选择视频并预览封面", padding=8)
+        f2.pack(fill="both", expand=True, padx=8, pady=4)
+        paned = ttk.Panedwindow(f2, orient="horizontal")
+        paned.pack(fill="both", expand=True)
+
+        left = ttk.Frame(paned)
+        cols = ("sel", "idx", "title", "dur", "video", "source")
+        self.tree = ttk.Treeview(left, columns=cols, show="headings", selectmode="browse")
+        for c, txt, w, anc in (("sel", "✓", 34, "center"), ("idx", "#", 38, "center"),
+                               ("title", "网页标题", 230, "w"), ("dur", "时长", 66, "center"),
+                               ("video", "视频地址", 360, "w"), ("source", "来源网页", 200, "w")):
+            self.tree.heading(c, text=txt)
+            self.tree.column(c, width=w, anchor=anc)
+        sb = ttk.Scrollbar(left, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        self.tree.bind("<Button-1>", self.toggle_sel)
+        self.tree.bind("<<TreeviewSelect>>", self.on_select)
+        bf = ttk.Frame(left)
+        bf.pack(fill="x", pady=4)
+        ttk.Button(bf, text="全选", command=lambda: self.select_all(True)).pack(side="left")
+        ttk.Button(bf, text="全不选", command=lambda: self.select_all(False)).pack(side="left", padx=6)
+        self.count_var = tk.StringVar(value="共 0 个视频，已选 0")
+        ttk.Label(bf, textvariable=self.count_var).pack(side="left", padx=10)
+        paned.add(left, weight=3)
+
+        right = ttk.Frame(paned, padding=6)
+        # 顶部留白让封面整体下移；用固定像素高度的容器承载封面，
+        # 避免旧写法 height=22（22 行文本 ≈ 350px）把整个面板撑高、
+        # 进而把底部下载区挤出窗口。COVER_FIT=(400,460)，容器给到 470px。
+        ttk.Frame(right, height=70).pack(fill="x")
+        cover_box = tk.Frame(right, width=416, height=470, bg="#1c1c1c")
+        cover_box.pack(padx=6, pady=(6, 8))
+        cover_box.pack_propagate(False)   # 固定高度，不随 label 内容变化
+        self.cover_lbl = tk.Label(cover_box, text="（点击左侧视频查看封面）", bg="#1c1c1c", fg="#bbb",
+                                  justify="center")
+        self.cover_lbl.pack(fill="both", expand=True)
+        self.cover_title = tk.StringVar(value="")
+        self.cover_meta = tk.StringVar(value="")
+        ttk.Label(right, textvariable=self.cover_title, wraplength=380,
+                  font=("Microsoft YaHei UI", 11, "bold")).pack(fill="x", padx=6, pady=(4, 0))
+        ttk.Label(right, textvariable=self.cover_meta, foreground="#0a7", wraplength=380,
+                  font=("Microsoft YaHei UI", 10)).pack(fill="x", padx=6, pady=(2, 0))
+        paned.add(right, weight=2)
+
+    # ---------- UI helpers ----------
+    def toggle_topmost(self):
+        self.topmost = not self.topmost
+        self.root.attributes("-topmost", self.topmost)
+        self.top_btn.configure(text="总在最前：开" if self.topmost else "总在最前：关")
+
+    # ---------- 剪贴板自动识别 ----------
+    def toggle_clipboard(self):
+        self.clip_watch = not self.clip_watch
+        self.clip_btn.configure(
+            text="剪贴板监听：开" if self.clip_watch else "剪贴板监听：关")
+        if self.clip_watch:
+            # 开启时读一次当前剪贴板，但只记录、不强制粘贴，
+            # 避免把开机前复制的旧内容误加进来；之后复制新网址才会触发。
+            self._last_clip = self._clipboard_text()
+            self.status.set("剪贴板监听已开启：复制链接后会自动粘贴到网址框（每行一个）")
+        else:
+            self.status.set("剪贴板监听已关闭")
+
+    def _clipboard_text(self):
+        try:
+            return self.root.clipboard_get()
+        except Exception:
+            return ""
+
+    def _poll_clipboard(self):
+        try:
+            if self.clip_watch:
+                txt = self._clipboard_text()
+                # 仅当内容变化、且非空时处理
+                if txt and txt != self._last_clip:
+                    self._last_clip = txt
+                    self._add_clip_urls(txt)
+        except Exception:
+            pass
+        self.root.after(800, self._poll_clipboard)
+
+    def _add_clip_urls(self, text):
+        """从剪贴板文本中提取网址，逐行追加到网址框，自动去重。"""
+        # 取已存在的网址集合用于去重
+        existing = {u.strip() for u in self.url_text.get("1.0", "end").splitlines() if u.strip()}
+        found = []
+        for raw in text.splitlines():
+            for m in re.finditer(r"https?://[^\s\"'<>]+", raw.strip(), re.I):
+                u = m.group(0).rstrip(".,;)），。")
+                # 只接受看起来像网页链接的（去掉明显是视频直链的可由后续扫描处理）
+                if u and u not in found and u not in existing:
+                    found.append(u)
+        if not found:
+            return
+        # 追加到文本框末尾，保证一行一个。
+        # 注意：Text 组件末尾本身带一个换行（"end-1c" 才是真实内容），
+        # 所以插入时只在需要时补一个前导换行，绝不在末尾再加 "\n"，否则每次都会多出空行。
+        cur = self.url_text.get("1.0", "end-1c")
+        prefix = "\n" if cur and not cur.endswith("\n") else ""
+        self.url_text.insert("end", prefix + "\n".join(found))
+        self.url_text.see("end")
+        self.status.set(f"剪贴板：已自动粘贴 {len(found)} 个网址（重复已跳过）")
+
+    def pick_lp(self):
+        p = filedialog.askopenfilename(title="选择 lightpanda.exe",
+                                       filetypes=[("lightpanda", "lightpanda.exe"), ("all", "*.*")])
+        if p:
+            self.lp_var.set(p)
+
+    def pick_dir(self):
+        d = filedialog.askdirectory(title="选择下载文件夹")
+        if d:
+            self.outdir.set(d)
+
+    def toggle_sel(self, event):
+        iid = self.tree.identify_row(event.y)
+        col = self.tree.identify_column(event.x)
+        if not iid or col != "#1":
+            return
+        idx = int(iid) - 1
+        self.items[idx]["selected"] = not self.items[idx]["selected"]
+        self._refresh_tree()
+        return "break"
+
+    def on_select(self, event):
+        sel = self.tree.selection()
+        if not sel:
+            return
+        idx = int(sel[0]) - 1
+        if 0 <= idx < len(self.items):
+            self._show_cover(self.items[idx])
+
+    def select_all(self, val):
+        for it in self.items:
+            it["selected"] = val
+        self._refresh_tree()
+
+    def _refresh_tree(self):
+        self.tree.delete(*self.tree.get_children())
+        for i, it in enumerate(self.items, 1):
+            self.tree.insert("", "end", iid=str(i), values=(
+                "✓" if it["selected"] else "☐", i, it.get("title", "")[:40],
+                it.get("duration_str", "--:--"), it["url"], it["source"]))
+        sel = sum(1 for it in self.items if it["selected"])
+        self.count_var.set(f"共 {len(self.items)} 个视频，已选 {sel}")
+
+    def _show_cover(self, it):
+        path = it.get("thumb")
+        if path and os.path.isfile(path):
+            try:
+                img = Image.open(path).convert("RGB")
+                # 等比缩放到预览框内（支持放大旧的小缓存图）
+                fw, fh = COVER_FIT
+                sc = min(fw / img.width, fh / img.height, 2.5)
+                nw, nh = max(1, int(img.width * sc)), max(1, int(img.height * sc))
+                if (nw, nh) != img.size:
+                    img = img.resize((nw, nh), Image.LANCZOS)
+                self._cur_thumb = ImageTk.PhotoImage(img)
+                self.cover_lbl.configure(image=self._cur_thumb, text="")
+            except Exception:
+                self.cover_lbl.configure(image="", text="封面加载失败")
+        else:
+            self.cover_lbl.configure(image="", text="（无封面 / 探测中…）")
+        self.cover_title.set(it.get("title", "")[:60])
+        self.cover_meta.set(f"时长 {it.get('duration_str', '--:--')}   |   格式 {it.get('fmt', 'MP4')}")
+
+    def log(self, s):
+        self.msg_q.put(("log", s))
+
+    def _drain_queue(self):
+        try:
+            while True:
+                m = self.msg_q.get_nowait()
+                kind = m[0]
+                if kind == "refresh":
+                    self._refresh_tree()
+                elif kind == "log":
+                    self.status.set(m[1])
+                elif kind == "meta":
+                    idx, dur, thumb, fmt = m[1], m[2], m[3], m[4]
+                    if 0 <= idx < len(self.items):
+                        self.items[idx]["duration"] = dur
+                        self.items[idx]["duration_str"] = fmt_duration(dur)
+                        self.items[idx]["thumb"] = thumb
+                        self.items[idx]["fmt"] = fmt
+                    self._refresh_tree()
+                    # 若当前正预览这一项，刷新预览
+                    sel = self.tree.selection()
+                    if sel and int(sel[0]) - 1 == idx:
+                        self._show_cover(self.items[idx])
+                elif kind == "progress":
+                    done, total, tag = m[1], m[2], (m[3] if len(m) > 3 else 0)
+                    self._prog_by_task[tag] = (done, total)
+                    # 多任务聚合：各任务完成比例取平均；总进度条表示整体百分比
+                    n = max(len(self._prog_by_task), 1)
+                    pct = sum(min(d / max(t, 1), 1.0) for d, t in self._prog_by_task.values()) / n
+                    self.prog["maximum"] = 100
+                    self.prog["value"] = int(pct * 100)
+                    if tag:
+                        self.status.set(f"第{tag}个：分片 {done}/{total}（{int(done*100/max(total,1))}%）｜"
+                                        f"整体约 {int(pct*100)}%，共 {n} 个并行下载中…")
+                    else:
+                        self.status.set(f"下载分片 {done}/{total}（{int(done*100/max(total,1))}%），请耐心等待…")
+                elif kind == "done":
+                    self.dl_btn.configure(state="normal")
+                    self.cancel_btn.configure(state="disabled")
+                    self.prog["value"] = 100
+                    self._prog_by_task.clear()
+                    self.status.set(m[1])
+                    messagebox.showinfo("完成", m[1])
+        except queue.Empty:
+            pass
+        self.root.after(100, self._drain_queue)
+
+    # ---------- scan ----------
+    def start_scan(self):
+        urls = [u.strip() for u in self.url_text.get("1.0", "end").splitlines() if u.strip()]
+        if not urls:
+            messagebox.showwarning("提示", "请先输入至少一个网址")
+            return
+        lp = self.lp_var.get().strip()
+        if not lp or not os.path.isfile(lp):
+            messagebox.showerror("错误", "未找到 lightpanda.exe，请手动指定路径")
+            return
+        self.items = []
+        self._refresh_tree()
+        self.scan_stop.clear()
+        threading.Thread(target=self._scan_worker, args=(urls, lp), daemon=True).start()
+
+    def _scan_worker(self, urls, lp):
+        added = 0
+        for n, page in enumerate(urls, 1):
+            self.log(f"扫描 {n}/{len(urls)}: {page}")
+            html, err = fetch_html(lp, page)
+            if not html:
+                self.log(f"  失败: {err}")
+                continue
+            title, og = extract_page_meta(html)
+            vids = extract_videos(html, page)
+            self.log(f"  发现 {len(vids)} 个视频，网页标题：{title[:36]}")
+            for vi, v in enumerate(vids, 1):
+                tag = hashlib.md5(v.encode("utf-8")).hexdigest()[:12]
+                vt = title if len(vids) == 1 else f"{title} [{vi}]"
+                it = {"url": v, "source": page, "title": vt, "selected": True,
+                      "duration": 0, "duration_str": "--:--", "thumb": None,
+                      "tag": tag, "og": og, "fmt": "MP4"}
+                self.items.append(it)
+                idx = len(self.items) - 1
+                self.msg_q.put(("refresh",))
+                # 探测封面与时长
+                self.log(f"  探测封面 {added+1}: {vt[:30]}")
+                dur, thumb = probe_video(v, page, og, tag)
+                is_m3u8 = v.lower().split("?")[0].endswith(".m3u8")
+                fmt_label = "HLS→MP4" if is_m3u8 else ("MP4" if v.lower().split("?")[0].endswith(".mp4") else "转MP4")
+                self.msg_q.put(("meta", idx, dur, thumb, fmt_label))
+                added += 1
+        self.log(f"扫描完成，共 {len(self.items)} 个视频（封面/时长已就绪）")
+
+    # ---------- download ----------
+    def start_download(self):
+        sel = [it for it in self.items if it["selected"]]
+        if not sel:
+            messagebox.showwarning("提示", "请先勾选至少一个视频")
+            return
+        outdir = self.outdir.get().strip()
+        if not outdir:
+            messagebox.showwarning("提示", "请选择下载文件夹")
+            return
+        os.makedirs(outdir, exist_ok=True)
+        try:
+            workers = max(1, min(10, int(self.concurrent_var.get())))
+        except (ValueError, tk.TclError):
+            workers = 3
+        workers = min(workers, len(sel))
+        self._prog_by_task.clear()
+        self.dl_stop.clear()
+        self.dl_btn.configure(state="disabled")
+        self.cancel_btn.configure(state="normal")
+        self.status.set(f"开始下载 {len(sel)} 个视频（同时 {workers} 个）并转换为 MP4，请耐心等待…")
+        lp = self.lp_var.get().strip()
+        ff = self.ff_var.get().strip()
+        if not os.path.isfile(ff):
+            ff = find_ffmpeg() or ""
+        threading.Thread(target=self._dl_worker,
+                         args=(sel, outdir, lp, ff, workers), daemon=True).start()
+
+    def cancel_download(self):
+        self.dl_stop.set()
+        self.status.set("正在取消下载…")
+        self.cancel_btn.configure(state="disabled")
+
+    def _dl_worker(self, sel, outdir, lp_path, ff, workers=3):
+        """按设定的并发数同时下载多个视频；每个任务进度独立打标后聚合显示。"""
+        ok = fail = 0
+        total = len(sel)
+
+        def run_one(i, it):
+            qtag = TaggedQueue(self.msg_q, i)
+            url = it["url"]
+            title = it.get("title", "")
+            self.msg_q.put(("log", f"[{i}/{total}] 开始下载: {title[:42]}"))
+            name = safe_filename_from_title(title, url, i)
+            final = os.path.join(outdir, name)
+            if os.path.exists(final):
+                final = os.path.join(outdir, f"{os.path.splitext(name)[0]}_{i}.mp4")
+
+            def do_download(u):
+                is_m3u8 = u.lower().split("?")[0].endswith(".m3u8")
+                if is_m3u8:
+                    raw = download_m3u8(u, final, it["source"], qtag, self.dl_stop)
+                else:
+                    ext = os.path.splitext(urlparse(u).path)[1].lower() or ".mp4"
+                    raw = os.path.join(outdir, f"_tmp_{i}{ext}")
+                    download_direct(u, raw, it["source"], qtag, self.dl_stop)
+                return convert_to_mp4(raw, final, ff)
+
+            try:
+                try:
+                    out = do_download(url)
+                except (urllib.error.HTTPError, OSError) as e:
+                    code = getattr(e, "code", None)
+                    if code in (403, 404, 410):
+                        self.msg_q.put(("log", f"[{i}] 签名可能过期(HTTP {code})，正在刷新链接…"))
+                        fresh = refresh_video_url(it["source"], url, lp_path)
+                        if not fresh or fresh == url:
+                            raise
+                        it["url"] = fresh
+                        out = do_download(fresh)
+                    else:
+                        raise
+                self.msg_q.put(("log", f"[{i}] 已保存: {out}"))
+                return True
+            except Exception as e:
+                if self.dl_stop.is_set():
+                    self.msg_q.put(("log", f"[{i}] 已取消"))
+                else:
+                    self.msg_q.put(("log", f"[{i}] 失败: {e}"))
+                return False
+
+        with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+            futures = {pool.submit(run_one, i, it): i for i, it in enumerate(sel, 1)}
+            for fu in as_completed(futures):
+                try:
+                    if fu.result():
+                        ok += 1
+                    else:
+                        fail += 1
+                except Exception:
+                    fail += 1
+        self.msg_q.put(("done", f"下载完成：成功 {ok}，失败 {fail}（均为 MP4）。文件夹：{outdir}"))
+
+
+def main():
+    # 高 DPI 支持（Windows）
+    try:
+        from ctypes import windll
+        windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        pass
+    root = tk.Tk()
+    App(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
