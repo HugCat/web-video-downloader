@@ -11,6 +11,8 @@ import os
 import re
 import sys
 import json
+import atexit
+import datetime
 import queue
 import ssl
 import shutil
@@ -44,7 +46,7 @@ SSL_CTX = ssl.create_default_context()
 SSL_CTX.check_hostname = False
 SSL_CTX.verify_mode = ssl.CERT_NONE
 
-APP_TITLE = "网页识别下载器(v1.0.0)"
+APP_TITLE = "网页识别下载器(v1.1.0)"
 THUMB_MAX = (380, 440)          # 封面缩略图最大尺寸
 COVER_FIT = (400, 460)          # 界面预览框上限（显示时按此比例缩放，支持放大旧缓存）
 THUMB_DIRNAME = "thumbs"        # 缩略图缓存目录
@@ -110,6 +112,37 @@ def thumbs_dir():
     d = os.path.join(app_dir(), THUMB_DIRNAME)
     os.makedirs(d, exist_ok=True)
     return d
+
+
+# ---------------- 设置记忆（配置文件存程序目录，便携解压后照样生效） ----------------
+SETTINGS_NAME = "settings.json"
+
+def settings_path():
+    return os.path.join(app_dir(), SETTINGS_NAME)
+
+
+def load_settings():
+    """读取上次保存的设置；任何异常都回退为默认值。"""
+    defaults = {"remember": True, "outdir": "", "last_exit": ""}
+    try:
+        p = settings_path()
+        if os.path.isfile(p):
+            with open(p, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                defaults.update({k: data[k] for k in defaults if k in data})
+    except Exception:
+        pass
+    return defaults
+
+
+def save_settings(data):
+    try:
+        with open(settings_path(), "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        return True
+    except Exception:
+        return False
 
 
 # ---------------- HTML 解析 / 视频识别 ----------------
@@ -612,11 +645,21 @@ class App:
         self.items = []           # dict: url, source, title, selected, duration, thumb, tag
         self.lp_path = find_lightpanda()
         self.ff_path = find_ffmpeg()
-        self.outdir = tk.StringVar(value=os.path.join(app_dir(), "downloads"))
+        # ---- 读取上次设置 ----
+        self.settings = load_settings()
+        self.remember_var = tk.BooleanVar(value=bool(self.settings.get("remember", True)))
+        self.last_exit = self.settings.get("last_exit", "")
+        _saved_outdir = self.settings.get("outdir", "")
+        _default_outdir = os.path.join(app_dir(), "downloads")
+        self.outdir = tk.StringVar(value=(_saved_outdir if self.remember_var.get() and _saved_outdir
+                                          else _default_outdir))
         self._cur_thumb = None    # 防止 PhotoImage 被 GC
         self.clip_watch = False   # 剪贴板自动识别开关
         self._last_clip = ""      # 上一次读到的剪贴板内容
         self._build_ui()
+        # 关闭窗口时记住退出时间与当前设置（atexit 兜底，防非正常关闭漏存）
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+        atexit.register(self._save_settings)
         self.root.after(100, self._drain_queue)
         self.root.after(800, self._poll_clipboard)
 
@@ -627,7 +670,10 @@ class App:
         self.prog = ttk.Progressbar(pb, mode="determinate")
         self.prog.pack(fill="x")
 
-        self.status = tk.StringVar(value="就绪")
+        _init_status = "就绪"
+        if self.last_exit:
+            _init_status += f"　|　上次退出：{self.last_exit}"
+        self.status = tk.StringVar(value=_init_status)
         ttk.Label(self.root, textvariable=self.status, anchor="w",
                   padding=(10, 4)).pack(side="bottom", fill="x")
 
@@ -668,7 +714,9 @@ class App:
         self.top_btn.pack(side="left")
         self.clip_btn = ttk.Button(row2, text="剪贴板监听：关", command=self.toggle_clipboard)
         self.clip_btn.pack(side="left", padx=6)
-        ttk.Label(row2, text="浏览器与 ffmpeg 自动查找；开启剪贴板监听后，复制的网址会自动粘贴到下方网址框",
+        ttk.Checkbutton(row2, text="记住上次设置", variable=self.remember_var,
+                        command=self._on_remember_changed).pack(side="left", padx=6)
+        ttk.Label(row2, text="浏览器与 ffmpeg 自动查找；复制的网址会自动粘贴到下方网址框",
                   foreground="#555").pack(side="left", padx=10)
 
         f1 = ttk.LabelFrame(self.root, text="① 输入网址（每行一个）", padding=8)
@@ -688,18 +736,25 @@ class App:
         paned.pack(fill="both", expand=True)
 
         left = ttk.Frame(paned)
-        cols = ("sel", "idx", "title", "dur", "video", "source")
+        # 列：删掉"视频地址"列，末尾新增"下载状态"列。
+        # 失败状态显示为红色"失败·点击重试"样式，点击该单元格即可重新解析并下载。
+        cols = ("sel", "idx", "title", "dur", "source", "status")
         self.tree = ttk.Treeview(left, columns=cols, show="headings", selectmode="browse")
         for c, txt, w, anc in (("sel", "✓", 34, "center"), ("idx", "#", 38, "center"),
-                               ("title", "网页标题", 230, "w"), ("dur", "时长", 66, "center"),
-                               ("video", "视频地址", 360, "w"), ("source", "来源网页", 200, "w")):
+                               ("title", "网页标题", 250, "w"), ("dur", "时长", 66, "center"),
+                               ("source", "来源网页", 300, "w"), ("status", "下载状态", 104, "center")):
             self.tree.heading(c, text=txt)
             self.tree.column(c, width=w, anchor=anc)
+        # 状态列 tag 着色：成功绿、失败红、下载中蓝；失败项加下划线模拟按钮
+        self.tree.tag_configure("ok", foreground="#0a7")
+        self.tree.tag_configure("fail", foreground="#d00", font=("Microsoft YaHei UI", 9, "underline"))
+        self.tree.tag_configure("running", foreground="#06c")
         sb = ttk.Scrollbar(left, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=sb.set)
         self.tree.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
         self.tree.bind("<Button-1>", self.toggle_sel)
+        self.tree.bind("<Motion>", self._on_tree_motion)
         self.tree.bind("<<TreeviewSelect>>", self.on_select)
         bf = ttk.Frame(left)
         bf.pack(fill="x", pady=4)
@@ -727,6 +782,34 @@ class App:
         ttk.Label(right, textvariable=self.cover_meta, foreground="#0a7", wraplength=380,
                   font=("Microsoft YaHei UI", 10)).pack(fill="x", padx=6, pady=(2, 0))
         paned.add(right, weight=2)
+
+    # ---------- 设置记忆 ----------
+    def _on_remember_changed(self):
+        """关掉记忆时立即清空已保存的设置；开启时立刻存一份当前状态。"""
+        if self.remember_var.get():
+            self._save_settings()
+        else:
+            save_settings({"remember": False})
+        on = "开" if self.remember_var.get() else "关"
+        self.status.set(f"记住上次设置：{on}（退出时保存下载地址与退出时间）")
+
+    def _save_settings(self):
+        try:
+            if not self.remember_var.get():
+                save_settings({"remember": False})
+                return
+            data = {
+                "remember": True,
+                "outdir": self.outdir.get().strip(),
+                "last_exit": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            save_settings(data)
+        except Exception:
+            pass
+
+    def on_close(self):
+        self._save_settings()
+        self.root.destroy()
 
     # ---------- UI helpers ----------
     def toggle_topmost(self):
@@ -797,16 +880,35 @@ class App:
         d = filedialog.askdirectory(title="选择下载文件夹")
         if d:
             self.outdir.set(d)
+            if self.remember_var.get():
+                self._save_settings()  # 选完即存，异常退出也不丢失
 
     def toggle_sel(self, event):
         iid = self.tree.identify_row(event.y)
         col = self.tree.identify_column(event.x)
-        if not iid or col != "#1":
+        if not iid:
             return
         idx = int(iid) - 1
+        # 状态列（第6列 #6）点击失败项 -> 重新解析并下载
+        if col == "#6" and 0 <= idx < len(self.items) and self.items[idx].get("status") == "失败":
+            self.retry_one(idx)
+            return "break"
+        if col != "#1":
+            return
         self.items[idx]["selected"] = not self.items[idx]["selected"]
         self._refresh_tree()
         return "break"
+
+    def _on_tree_motion(self, event):
+        """鼠标移到失败项的状态单元格时变成手型，提示可点击重试。"""
+        iid = self.tree.identify_row(event.y)
+        col = self.tree.identify_column(event.x)
+        if iid and col == "#6":
+            idx = int(iid) - 1
+            if 0 <= idx < len(self.items) and self.items[idx].get("status") == "失败":
+                self.tree.configure(cursor="hand2")
+                return
+        self.tree.configure(cursor="")
 
     def on_select(self, event):
         sel = self.tree.selection()
@@ -824,11 +926,23 @@ class App:
     def _refresh_tree(self):
         self.tree.delete(*self.tree.get_children())
         for i, it in enumerate(self.items, 1):
-            self.tree.insert("", "end", iid=str(i), values=(
+            status = it.get("status", "")
+            if status == "成功":
+                st_txt, tag = "✓ 成功", "ok"
+            elif status == "失败":
+                st_txt, tag = "失败·点击重试", "fail"
+            elif status == "重试中" or status == "下载中":
+                st_txt, tag = "下载中…", "running"
+            else:
+                st_txt, tag = "待下载", ""
+            self.tree.insert("", "end", iid=str(i), tags=(tag,) if tag else (), values=(
                 "✓" if it["selected"] else "☐", i, it.get("title", "")[:40],
-                it.get("duration_str", "--:--"), it["url"], it["source"]))
+                it.get("duration_str", "--:--"), it["source"], st_txt))
         sel = sum(1 for it in self.items if it["selected"])
-        self.count_var.set(f"共 {len(self.items)} 个视频，已选 {sel}")
+        ok = sum(1 for it in self.items if it.get("status") == "成功")
+        fail = sum(1 for it in self.items if it.get("status") == "失败")
+        extra = f"，成功 {ok}，失败 {fail}" if (ok or fail) else ""
+        self.count_var.set(f"共 {len(self.items)} 个视频，已选 {sel}{extra}")
 
     def _show_cover(self, it):
         path = it.get("thumb")
@@ -894,6 +1008,9 @@ class App:
                     self._prog_by_task.clear()
                     self.status.set(m[1])
                     messagebox.showinfo("完成", m[1])
+                elif kind == "retry_done":
+                    # 单项重试完成：只更新状态栏，不弹完成框（避免打断）
+                    self.status.set(m[1])
         except queue.Empty:
             pass
         self.root.after(100, self._drain_queue)
@@ -929,7 +1046,8 @@ class App:
                 vt = title if len(vids) == 1 else f"{title} [{vi}]"
                 it = {"url": v, "source": page, "title": vt, "selected": True,
                       "duration": 0, "duration_str": "--:--", "thumb": None,
-                      "tag": tag, "og": og, "fmt": "MP4"}
+                      "tag": tag, "og": og, "fmt": "MP4",
+                      "status": "", "no": len(self.items) + 1}
                 self.items.append(it)
                 idx = len(self.items) - 1
                 self.msg_q.put(("refresh",))
@@ -975,53 +1093,107 @@ class App:
         self.status.set("正在取消下载…")
         self.cancel_btn.configure(state="disabled")
 
+    def _download_one(self, it, outdir, ff, seq, lp_path, label, force_refresh=False):
+        """下载单个视频并写回状态。返回 True/False。
+        seq 用 item 的全局序号（no），保证重试与首次下载文件名一致；
+        force_refresh=True 时先重新解析网页拿最新链接再下载（供失败重试用）。"""
+        qtag = TaggedQueue(self.msg_q, seq)
+        title = it.get("title", "")
+        url = it["url"]
+        it["status"] = "下载中"
+        self.msg_q.put(("refresh",))
+        self.msg_q.put(("log", f"[{label}] 开始下载: {title[:42]}"))
+
+        name = safe_filename_from_title(title, url, seq)
+        final = os.path.join(outdir, name)
+        if os.path.exists(final):
+            final = os.path.join(outdir, f"{os.path.splitext(name)[0]}_{seq}.mp4")
+
+        def do_download(u):
+            is_m3u8 = u.lower().split("?")[0].endswith(".m3u8")
+            if is_m3u8:
+                raw = download_m3u8(u, final, it["source"], qtag, self.dl_stop)
+            else:
+                ext = os.path.splitext(urlparse(u).path)[1].lower() or ".mp4"
+                raw = os.path.join(outdir, f"_tmp_{seq}{ext}")
+                download_direct(u, raw, it["source"], qtag, self.dl_stop)
+            return convert_to_mp4(raw, final, ff)
+
+        try:
+            # 重试：主动重新解析来源网页，拿到最新视频链接（签名/地址可能已变）
+            if force_refresh:
+                fresh = refresh_video_url(it["source"], url, lp_path)
+                if fresh and fresh != url:
+                    self.msg_q.put(("log", f"[{label}] 重新解析到新链接，开始下载"))
+                    url = fresh
+                    it["url"] = fresh
+                else:
+                    self.msg_q.put(("log", f"[{label}] 链接未变化，直接重试"))
+            try:
+                out = do_download(url)
+            except (urllib.error.HTTPError, OSError) as e:
+                code = getattr(e, "code", None)
+                if code in (403, 404, 410):
+                    self.msg_q.put(("log", f"[{label}] 签名可能过期(HTTP {code})，正在刷新链接…"))
+                    fresh = refresh_video_url(it["source"], url, lp_path)
+                    if not fresh or fresh == url:
+                        raise
+                    url = fresh
+                    it["url"] = fresh
+                    out = do_download(fresh)
+                else:
+                    raise
+            self.msg_q.put(("log", f"[{label}] 已保存: {out}"))
+            it["status"] = "成功"
+            self.msg_q.put(("refresh",))
+            return True
+        except Exception as e:
+            if self.dl_stop.is_set():
+                self.msg_q.put(("log", f"[{label}] 已取消"))
+                it["status"] = ""  # 取消回到待下载
+            else:
+                self.msg_q.put(("log", f"[{label}] 失败: {e}"))
+                it["status"] = "失败"
+            self.msg_q.put(("refresh",))
+            return False
+
+    def retry_one(self, idx):
+        """点击失败状态单元格：重新解析网页并只重下这一项（不弹完成框）。"""
+        if not (0 <= idx < len(self.items)):
+            return
+        it = self.items[idx]
+        if it.get("status") != "失败":
+            return
+        outdir = self.outdir.get().strip()
+        if not outdir:
+            messagebox.showwarning("提示", "请先选择下载文件夹")
+            return
+        os.makedirs(outdir, exist_ok=True)
+        lp = self.lp_var.get().strip()
+        ff = self.ff_var.get().strip()
+        if not os.path.isfile(ff):
+            ff = find_ffmpeg() or ""
+        self.dl_stop.clear()
+        it["selected"] = True
+        self._refresh_tree()
+        self.status.set(f"正在重新解析并重试第 {idx + 1} 项：{it.get('title', '')[:36]}")
+        threading.Thread(target=self._retry_worker,
+                         args=(it, outdir, lp, ff, idx), daemon=True).start()
+
+    def _retry_worker(self, it, outdir, lp_path, ff, idx):
+        seq = it.get("no", idx + 1)
+        ok = self._download_one(it, outdir, ff, seq, lp_path,
+                                f"重试{idx + 1}", force_refresh=True)
+        self.msg_q.put(("retry_done", f"第 {idx + 1} 项重试{'成功' if ok else '失败'}：{it.get('title', '')[:36]}"))
+
     def _dl_worker(self, sel, outdir, lp_path, ff, workers=3):
         """按设定的并发数同时下载多个视频；每个任务进度独立打标后聚合显示。"""
         ok = fail = 0
         total = len(sel)
 
         def run_one(i, it):
-            qtag = TaggedQueue(self.msg_q, i)
-            url = it["url"]
-            title = it.get("title", "")
-            self.msg_q.put(("log", f"[{i}/{total}] 开始下载: {title[:42]}"))
-            name = safe_filename_from_title(title, url, i)
-            final = os.path.join(outdir, name)
-            if os.path.exists(final):
-                final = os.path.join(outdir, f"{os.path.splitext(name)[0]}_{i}.mp4")
-
-            def do_download(u):
-                is_m3u8 = u.lower().split("?")[0].endswith(".m3u8")
-                if is_m3u8:
-                    raw = download_m3u8(u, final, it["source"], qtag, self.dl_stop)
-                else:
-                    ext = os.path.splitext(urlparse(u).path)[1].lower() or ".mp4"
-                    raw = os.path.join(outdir, f"_tmp_{i}{ext}")
-                    download_direct(u, raw, it["source"], qtag, self.dl_stop)
-                return convert_to_mp4(raw, final, ff)
-
-            try:
-                try:
-                    out = do_download(url)
-                except (urllib.error.HTTPError, OSError) as e:
-                    code = getattr(e, "code", None)
-                    if code in (403, 404, 410):
-                        self.msg_q.put(("log", f"[{i}] 签名可能过期(HTTP {code})，正在刷新链接…"))
-                        fresh = refresh_video_url(it["source"], url, lp_path)
-                        if not fresh or fresh == url:
-                            raise
-                        it["url"] = fresh
-                        out = do_download(fresh)
-                    else:
-                        raise
-                self.msg_q.put(("log", f"[{i}] 已保存: {out}"))
-                return True
-            except Exception as e:
-                if self.dl_stop.is_set():
-                    self.msg_q.put(("log", f"[{i}] 已取消"))
-                else:
-                    self.msg_q.put(("log", f"[{i}] 失败: {e}"))
-                return False
+            seq = it.get("no", i)
+            return self._download_one(it, outdir, ff, seq, lp_path, f"{i}/{total}")
 
         with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
             futures = {pool.submit(run_one, i, it): i for i, it in enumerate(sel, 1)}
