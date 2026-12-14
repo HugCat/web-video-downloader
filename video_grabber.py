@@ -1083,12 +1083,30 @@ class App:
         self.url_text.pack(fill="x")
         btn1 = ttk.Frame(f1)
         btn1.pack(fill="x", pady=4)
-        ttk.Button(btn1, text="扫描网页视频", command=self.start_scan).pack(side="left")
+        ttk.Button(btn1, text="扫描识别（网址+源码）", command=self.start_scan).pack(side="left")
         ttk.Button(btn1, text="清空网址", command=lambda: self.url_text.delete("1.0", "end")).pack(side="left", padx=6)
         ttk.Label(btn1, text="扫描识别封面与时长，下载统一 MP4",
                   foreground="#555").pack(side="left", padx=10)
 
-        f2 = ttk.LabelFrame(self.root, text="② 选择视频并预览封面", padding=8)
+        # ② 粘贴网页源码：站点被网络封锁时，把浏览器另存的 HTML 整段粘进来，
+        # 直接走同一套解码/识别流程；来源地址从 canonical/og:url 还原。
+        f_src = ttk.LabelFrame(self.root, text="② 粘贴网页源码（可选，优先解析）", padding=8)
+        f_src.pack(side="top", fill="x", padx=8, pady=4)
+        src_wrap = ttk.Frame(f_src)
+        src_wrap.pack(fill="x")
+        self.src_text = tk.Text(src_wrap, height=4, wrap="none")
+        self.src_text.pack(side="left", fill="x", expand=True)
+        src_sb = ttk.Scrollbar(src_wrap, orient="vertical", command=self.src_text.yview)
+        self.src_text.configure(yscrollcommand=src_sb.set)
+        src_sb.pack(side="right", fill="y")
+        btn_src = ttk.Frame(f_src)
+        btn_src.pack(fill="x", pady=4)
+        ttk.Button(btn_src, text="清空源码",
+                   command=lambda: self.src_text.delete("1.0", "end")).pack(side="left")
+        ttk.Label(btn_src, text="网页另存为 HTML 后整段粘贴；自动还原来源地址用于下载",
+                  foreground="#555").pack(side="left", padx=10)
+
+        f2 = ttk.LabelFrame(self.root, text="③ 选择视频并预览封面", padding=8)
         f2.pack(fill="both", expand=True, padx=8, pady=4)
         paned = ttk.Panedwindow(f2, orient="horizontal")
         paned.pack(fill="both", expand=True)
@@ -1208,6 +1226,11 @@ class App:
 
     def _add_clip_urls(self, text):
         """从剪贴板文本中提取网址，逐行追加到网址框，自动去重。"""
+        # 整段网页源码不要拆成几十条网址塞进网址框；提示粘到源码区
+        head = (text or "")[:3000].lower()
+        if "<!doctype" in head or "<html" in head or "<head" in head:
+            self.status.set("剪贴板是网页源码：请粘贴到「粘贴网页源码」框")
+            return
         # 取已存在的网址集合用于去重
         existing = {u.strip() for u in self.url_text.get("1.0", "end").splitlines() if u.strip()}
         found = []
@@ -1376,24 +1399,35 @@ class App:
     # ---------- scan ----------
     def start_scan(self):
         urls = [u.strip() for u in self.url_text.get("1.0", "end").splitlines() if u.strip()]
-        if not urls:
-            messagebox.showwarning("提示", "请先输入至少一个网址")
+        pasted = self.src_text.get("1.0", "end").strip()
+        if not urls and not pasted:
+            messagebox.showwarning("提示", "请至少输入一个网址，或在源码区粘贴网页源码")
             return
+        # 每项为 (页面地址, 粘贴的源码)；粘贴源码优先，其次本地 HTML 文件，最后走浏览器
+        tasks = [("", pasted)] if pasted else []
+        tasks.extend((u, "") for u in urls)
         lp = self.lp_var.get().strip()
-        # 输入可以是本地保存的网页源码，此时不需要浏览器（用于站点被网络封锁时）
-        if not all(is_local_source(u) for u in urls) and (not lp or not os.path.isfile(lp)):
+        # 只有确实需要访问网页时才要求 lightpanda.exe
+        need_browser = any(not src and not is_local_source(page) for page, src in tasks)
+        if need_browser and (not lp or not os.path.isfile(lp)):
             messagebox.showerror("错误", "未找到 lightpanda.exe，请手动指定路径")
             return
         self.items = []
         self._refresh_tree()
         self.scan_stop.clear()
-        threading.Thread(target=self._scan_worker, args=(urls, lp), daemon=True).start()
+        threading.Thread(target=self._scan_worker, args=(tasks, lp), daemon=True).start()
 
-    def _scan_worker(self, urls, lp):
+    def _scan_worker(self, tasks, lp):
         added = 0
-        for n, page in enumerate(urls, 1):
-            self.log(f"扫描 {n}/{len(urls)}: {page}")
-            if is_local_source(page):
+        for n, (page, pasted_html) in enumerate(tasks, 1):
+            label = "粘贴的网页源码" if pasted_html else page
+            self.log(f"扫描 {n}/{len(tasks)}: {label}")
+            if pasted_html:
+                html = pasted_html
+                err = "" if html else "源码为空"
+                source_ref = page_source_url(html, "")
+                self.log(f"  源码 {len(html)} 字符，来源：{source_ref or '未识别（按相对路径处理）'}")
+            elif is_local_source(page):
                 html = load_local_html(page)
                 err = "" if html else "本地 HTML 文件读取失败"
                 source_ref = page_source_url(html, page)
