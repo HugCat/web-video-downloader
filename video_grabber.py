@@ -287,9 +287,25 @@ def extract_page_meta(html_text):
     return title, og
 
 
+def detect_proxy():
+    """探测可用代理：显式 VG_HTTP_PROXY > 环境变量(HTTPS/HTTP_PROXY)。
+    Lightpanda 是独立进程，不读系统代理，必须显式 --http-proxy 传入。"""
+    p = os.environ.get("VG_HTTP_PROXY", "").strip()
+    if p:
+        return p
+    for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
+        v = os.environ.get(k, "").strip()
+        if v and not v.startswith("no_proxy"):
+            return v
+    return ""
+
+
 def fetch_html(lp_path, url, timeout=90):
     cmd = [lp_path, "fetch", url, "--dump", "html",
            "--insecure-disable-tls-host-verification"]
+    proxy = detect_proxy()
+    if proxy:
+        cmd += ["--http-proxy", proxy]
     try:
         proc = subprocess.run(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
