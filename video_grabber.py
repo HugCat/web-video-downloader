@@ -64,6 +64,34 @@ VIDEO_RE = re.compile(
 )
 ABS_VIDEO_RE = VIDEO_RE
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/122 Safari/537.36"
+
+
+def browser_headers(target="", referer=""):
+    """浏览器风格请求头。部分 CDN 校验 Origin/Sec-Fetch，只有 UA+Referer 会 403。"""
+    origin = ""
+    try:
+        rp = urlparse(referer or "")
+        tp = urlparse(target or "")
+        if rp.scheme and rp.netloc:
+            origin = f"{rp.scheme}://{rp.netloc}"
+        same = bool(rp.netloc and tp.netloc and rp.netloc == tp.netloc)
+    except Exception:
+        same = False
+    headers = {
+        "User-Agent": UA,
+        "Accept": "*/*",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+        "Sec-Fetch-Dest": "empty",
+        "Sec-Fetch-Mode": "cors",
+        "Sec-Fetch-Site": "same-origin" if same else "cross-site",
+    }
+    if referer:
+        headers["Referer"] = referer
+    if origin:
+        headers["Origin"] = origin
+    return headers
+
+
 # --noconsole 打包后，子进程若不隐藏控制台，Windows 会为每个 ffmpeg/lightpanda
 # 进程弹一个黑框并一闪而过。统一用 CREATE_NO_WINDOW 抑制。
 NO_WIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -145,6 +173,231 @@ def save_settings(data):
         return False
 
 
+# ---------------- 通用 JS Packer/eval 静态解码 ----------------
+# 很多站点把播放地址写成 Dean Edwards Packer 形式：
+#   eval(function(p,a,c,k,e,d){...}('...',16,16,'k1|k2|...'.split('|'),0,{}))
+# 这里只做静态解码（不执行任何 JS），支持多层嵌套、base36 与 base-a 两种
+# token 编码，可还原被混淆的 m3u8/mp4 地址供下面的识别逻辑使用。
+_PACKER_FN_RE = re.compile(r"\bfunction\s*\(\s*p\s*,\s*a\s*,\s*c\s*,\s*k\s*,\s*e\s*,\s*d\s*\)\s*\{")
+
+
+def _b36(n):
+    if n == 0:
+        return "0"
+    chars = "0123456789abcdefghijklmnopqrstuvwxyz"
+    out = []
+    while n:
+        n, r = divmod(n, 36)
+        out.append(chars[r])
+    return "".join(reversed(out))
+
+
+def _packer_token(n, a):
+    """模拟 Packer 的 e(c)：a<=36 时与 base36 一致，a>36 时高位字符加 29。"""
+    if a <= 1:
+        return _b36(n)
+    prefix = "" if n < a else _packer_token(n // a, a)
+    r = n % a
+    return prefix + (chr(r + 29) if r > 35 else _b36(r))
+
+
+def _js_unescape(s):
+    out = []
+    i = 0
+    while i < len(s):
+        c = s[i]
+        if c == "\\" and i + 1 < len(s):
+            n = s[i + 1]
+            if n == "x" and i + 3 < len(s):
+                try:
+                    out.append(chr(int(s[i + 2:i + 4], 16)))
+                    i += 4
+                    continue
+                except ValueError:
+                    pass
+            if n == "u" and i + 5 < len(s):
+                try:
+                    out.append(chr(int(s[i + 2:i + 6], 16)))
+                    i += 6
+                    continue
+                except ValueError:
+                    pass
+            out.append({"n": "\n", "r": "\r", "t": "\t", "b": "\b",
+                        "f": "\f", "v": "\v", "0": "\0"}.get(n, n))
+            i += 2
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+def _js_string(s):
+    """解析 JS 单/双引号字符串字面量，返回未转义后的内容。"""
+    s = s.strip()
+    if len(s) < 2 or s[0] not in "\"'":
+        return None
+    q = s[0]
+    buf = []
+    i = 1
+    while i < len(s):
+        c = s[i]
+        if c == "\\" and i + 1 < len(s):
+            n = s[i + 1]
+            if n in "xu" and i + (4 if n == "x" else 6) <= len(s):
+                width = 4 if n == "x" else 6
+                buf.append(s[i:i + width])
+                i += width
+                continue
+            buf.append(s[i:i + 2])
+            i += 2
+            continue
+        if c == q:
+            break
+        buf.append(c)
+        i += 1
+    return _js_unescape("".join(buf))
+
+
+def _js_block_end(s, start, open_ch, close_ch):
+    """括号/花括号配对，跳过字符串字面量中的括号。"""
+    depth = 0
+    quote = None
+    i = start
+    while i < len(s):
+        c = s[i]
+        if quote:
+            if c == "\\":
+                i += 2
+                continue
+            if c == quote:
+                quote = None
+        else:
+            if c in "\"'":
+                quote = c
+            elif c == open_ch:
+                depth += 1
+            elif c == close_ch:
+                depth -= 1
+                if depth == 0:
+                    return i
+        i += 1
+    return -1
+
+
+def _split_top_args(s):
+    parts = []
+    depth = 0
+    quote = None
+    buf = []
+    i = 0
+    while i < len(s):
+        c = s[i]
+        if quote:
+            buf.append(c)
+            if c == "\\" and i + 1 < len(s):
+                buf.append(s[i + 1])
+                i += 2
+                continue
+            if c == quote:
+                quote = None
+        else:
+            if c in "\"'":
+                quote = c
+                buf.append(c)
+            elif c in "([{":
+                depth += 1
+                buf.append(c)
+            elif c in ")]}":
+                depth -= 1
+                buf.append(c)
+            elif c == "," and depth == 0:
+                parts.append("".join(buf))
+                buf = []
+            else:
+                buf.append(c)
+        i += 1
+    if buf:
+        parts.append("".join(buf))
+    return parts
+
+
+def _decode_packer_at(s, m):
+    body_start = s.find("{", m.start())
+    if body_start == -1:
+        return None
+    body_end = _js_block_end(s, body_start, "{", "}")
+    if body_end == -1:
+        return None
+    body = s[body_start + 1:body_end]
+    pos = body_end + 1
+    while pos < len(s) and s[pos].isspace():
+        pos += 1
+    if pos >= len(s) or s[pos] != "(":
+        return None
+    args_end = _js_block_end(s, pos, "(", ")")
+    if args_end == -1:
+        return None
+    args = _split_top_args(s[pos + 1:args_end])
+    if len(args) < 4:
+        return None
+    payload = _js_string(args[0])
+    if payload is None:
+        return None
+    try:
+        a = int(args[1].strip(), 10)
+        c = int(args[2].strip(), 10)
+    except ValueError:
+        return None
+    if not (1 <= a <= 20000 and 1 <= c <= 20000):
+        return None
+    k_expr = args[3].strip()
+    if ".split(" in k_expr:
+        k_str = _js_string(k_expr[:k_expr.index(".split(")])
+        if k_str is None:
+            return None
+        k = k_str.split("|")
+    elif k_expr.startswith("["):
+        try:
+            k = json.loads(k_expr)
+        except Exception:
+            return None
+    else:
+        return None
+    # 简版 Packer 用 c.toString(36)；标准版可能用 base-a + 高位字符偏移
+    simple = ("toString(36)" in body and "parseInt" not in body
+              and "fromCharCode" not in body)
+    table = {}
+    for idx, val in enumerate(k[:c]):
+        if val:
+            table[(_b36(idx) if simple else _packer_token(idx, a))] = val
+    return re.sub(r"\b\w+\b", lambda mm: table.get(mm.group(0), mm.group(0)), payload)
+
+
+def unpack_js_packers(html, max_layers=5):
+    """静态解码 HTML 中的 eval-Packer 块，返回去重后的各层解码文本。"""
+    if not _PACKER_FN_RE.search(html):
+        return []
+    seen = set()
+    out = []
+    queue = [html]
+    for _ in range(max_layers):
+        nxt = []
+        for text in queue:
+            for m in _PACKER_FN_RE.finditer(text):
+                try:
+                    decoded = _decode_packer_at(text, m)
+                except Exception:
+                    continue
+                if decoded and decoded != text and len(decoded) < 2_000_000 and decoded not in seen:
+                    seen.add(decoded)
+                    out.append(decoded)
+                    nxt.append(decoded)
+        queue = nxt
+        if not queue:
+            break
+    return out
+
+
 # ---------------- HTML 解析 / 视频识别 ----------------
 
 class VideoHTMLParser(HTMLParser):
@@ -202,7 +455,11 @@ def is_video_url(url):
 
 
 def extract_videos(html, base_url):
-    """从 HTML 提取视频 URL，返回去重后的列表（已排除 h265/hevc 备用流）。"""
+    """从 HTML 提取视频 URL，返回去重后的列表（已排除 h265/hevc 备用流）。
+
+    除明文 HTML/JSON 外，还会静态解码 eval-Packer 混淆块；这类站点把真实
+    播放地址藏在字符串字典里，单纯正则会识别为 0 个视频。
+    """
     out = []
     excluded = []          # 备用流 URL（清洗后的形式）
     raw_main = []          # 播放器 JSON 里的主流 URL（清洗后）
@@ -236,39 +493,47 @@ def extract_videos(html, base_url):
         if u:
             add_cleaned(clean(u))
 
-    parser = VideoHTMLParser()
+    # 原始 HTML + 所有静态解码层（嵌套 Packer 逐层展开）
+    layers = [html]
     try:
-        parser.feed(html)
+        layers.extend(unpack_js_packers(html))
     except Exception:
         pass
-    for u in parser.found:
-        raw_from_attrs.append(clean(u))
-    # 先解析所有播放器 JSON：主流进 raw_main，h265/hevc 备用流进 excluded
-    for blob in parser.json_blobs:
-        cleaned = htmlmod.unescape(blob).replace("\\/", "/").replace("\\u002F", "/")
+
+    for text in layers:
+        parser = VideoHTMLParser()
         try:
-            cfg = json.loads(cleaned)
-            found, backup = [], []
-            walk_json_for_videos(cfg, found, excluded=backup)
-            raw_main.extend(clean(u) for u in found)
-            excluded.extend(clean(u) for u in backup)
+            parser.feed(text)
         except Exception:
-            for m in ABS_VIDEO_RE.findall(cleaned):
-                raw_main.append(clean(m))
-    excluded = [x for x in excluded if x]
-    # 统一加入：主流优先，其次标签属性，最后正则兜底；全部经过备用流过滤
-    for u in raw_main:
-        add_cleaned(u)
-    for u in raw_from_attrs:
-        add_cleaned(u)
-    for m in VIDEO_RE.findall(html):
-        add(m)
-    for m in re.findall(r"""["']([^"'\s]+?\.(?:mp4|m4v|webm|mkv|avi|mov|flv|ts|m3u8)(?:\?[^"'\s]*)?)["']""", html, re.I):
-        add(m)
-    if "\\u002F" in html or "\\/" in html:
-        decoded = html.replace("\\u002F", "/").replace("\\/", "/")
-        for m in ABS_VIDEO_RE.findall(decoded):
+            pass
+        for u in parser.found:
+            raw_from_attrs.append(clean(u))
+        # 先解析所有播放器 JSON：主流进 raw_main，h265/hevc 备用流进 excluded
+        for blob in parser.json_blobs:
+            cleaned = htmlmod.unescape(blob).replace("\\/", "/").replace("\\u002F", "/")
+            try:
+                cfg = json.loads(cleaned)
+                found, backup = [], []
+                walk_json_for_videos(cfg, found, excluded=backup)
+                raw_main.extend(clean(u) for u in found)
+                excluded.extend(clean(u) for u in backup)
+            except Exception:
+                for m in ABS_VIDEO_RE.findall(cleaned):
+                    raw_main.append(clean(m))
+        excluded = [x for x in excluded if x]
+        # 统一加入：主流优先，其次标签属性，最后正则兜底；全部经过备用流过滤
+        for u in raw_main:
+            add_cleaned(u)
+        for u in raw_from_attrs:
+            add_cleaned(u)
+        for m in VIDEO_RE.findall(text):
             add(m)
+        for m in re.findall(r"""["']([^"'\s]+?\.(?:mp4|m4v|webm|mkv|avi|mov|flv|ts|m3u8)(?:\?[^"'\s]*)?)["']""", text, re.I):
+            add(m)
+        if "\\u002F" in text or "\\/" in text:
+            decoded = text.replace("\\u002F", "/").replace("\\/", "/")
+            for m in ABS_VIDEO_RE.findall(decoded):
+                add(m)
     return out
 
 
@@ -324,7 +589,7 @@ def refresh_video_url(source_page, old_url, lp_path=None):
         html, _ = fetch_html(lp_path, source_page, timeout=120)
     if not html:
         try:
-            req = urllib.request.Request(source_page, headers={"User-Agent": UA})
+            req = urllib.request.Request(source_page, headers=browser_headers(source_page))
             html = urllib.request.urlopen(req, timeout=60, context=SSL_CTX).read().decode("utf-8", "replace")
         except Exception:
             return None
@@ -345,15 +610,49 @@ def refresh_video_url(source_page, old_url, lp_path=None):
 
 # ---------------- 下载核心 ----------------
 
+def find_curl():
+    """Windows 10+ 自带 curl.exe；作为 urllib 被 CDN 指纹拦截时的备用下载后端。"""
+    for c in (os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
+                           "System32", "curl.exe"), "curl"):
+        try:
+            if shutil.which(c) or os.path.isfile(c):
+                return c
+        except Exception:
+            pass
+    return None
+
+
+CURL = find_curl()
+
+
+def _curl_bytes(u, referer, timeout):
+    if not CURL:
+        raise RuntimeError("curl 不可用")
+    cmd = [CURL, "-fsSL", "--max-time", str(int(timeout))]
+    for k, v in browser_headers(u, referer).items():
+        cmd += ["-H", f"{k}: {v}"]
+    cmd.append(u)
+    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       timeout=timeout + 10, creationflags=NO_WIN)
+    if r.returncode != 0 or not r.stdout:
+        raise RuntimeError(r.stderr.decode("utf-8", "replace")[:200] or "curl 下载失败")
+    return r.stdout
+
+
 def _get_bytes(u, referer, timeout=60, retries=2):
     last = None
     for _ in range(retries + 1):
         try:
-            req = urllib.request.Request(u, headers={"User-Agent": UA, "Referer": referer})
+            req = urllib.request.Request(u, headers=browser_headers(u, referer))
             with urllib.request.urlopen(req, timeout=timeout, context=SSL_CTX) as r:
                 return r.read()
         except Exception as e:
             last = e
+            if CURL:
+                try:
+                    return _curl_bytes(u, referer, timeout)
+                except Exception as e2:
+                    last = e2
     raise last
 
 
@@ -447,7 +746,7 @@ def download_m3u8(url, dest, referer, msg_q, stop_evt):
 
 
 def download_direct(url, dest, referer, msg_q, stop_evt):
-    req = urllib.request.Request(url, headers={"User-Agent": UA, "Referer": referer})
+    req = urllib.request.Request(url, headers=browser_headers(url, referer))
     with urllib.request.urlopen(req, timeout=60, context=SSL_CTX) as resp, open(dest, "wb") as f:
         total = int(resp.headers.get("Content-Length") or 0)
         done = 0
