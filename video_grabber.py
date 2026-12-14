@@ -583,6 +583,49 @@ def fetch_html(lp_path, url, timeout=90):
         return "", str(e)
 
 
+def is_local_source(value):
+    """输入框里的一行可以是本地 HTML 源码文件（含 file:// URI）。"""
+    if not value:
+        return False
+    if value.lower().startswith("file://"):
+        return True
+    return os.path.isfile(value)
+
+
+def load_local_html(value):
+    if value.lower().startswith("file://"):
+        value = urlparse(value).path
+        if value.startswith("/") and len(value) > 2 and value[2] == ":":
+            value = value[1:]
+    try:
+        with open(value, "rb") as f:
+            raw = f.read()
+    except Exception:
+        return ""
+    for enc in ("utf-8", "gb18030", "gbk"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", "replace")
+
+
+def page_source_url(html, fallback=""):
+    """从 canonical / og:url 还原页面原始 URL，用作相对地址基准和下载 Referer。"""
+    patterns = (
+        r'<link[^>]+rel=["\']canonical["\'][^>]+href=["\']([^"\']+)',
+        r'<meta[^>]+property=["\']og:url["\'][^>]+content=["\']([^"\']+)',
+        r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:url["\']',
+    )
+    for pat in patterns:
+        m = re.search(pat, html or "", re.I)
+        if m:
+            u = htmlmod.unescape(m.group(1)).strip()
+            if re.match(r"^https?://", u, re.I):
+                return u
+    return fallback
+
+
 def refresh_video_url(source_page, old_url, lp_path=None):
     html = ""
     if lp_path and os.path.isfile(lp_path):
@@ -1337,7 +1380,8 @@ class App:
             messagebox.showwarning("提示", "请先输入至少一个网址")
             return
         lp = self.lp_var.get().strip()
-        if not lp or not os.path.isfile(lp):
+        # 输入可以是本地保存的网页源码，此时不需要浏览器（用于站点被网络封锁时）
+        if not all(is_local_source(u) for u in urls) and (not lp or not os.path.isfile(lp)):
             messagebox.showerror("错误", "未找到 lightpanda.exe，请手动指定路径")
             return
         self.items = []
@@ -1349,17 +1393,25 @@ class App:
         added = 0
         for n, page in enumerate(urls, 1):
             self.log(f"扫描 {n}/{len(urls)}: {page}")
-            html, err = fetch_html(lp, page)
+            if is_local_source(page):
+                html = load_local_html(page)
+                err = "" if html else "本地 HTML 文件读取失败"
+                source_ref = page_source_url(html, page)
+                if source_ref != page:
+                    self.log(f"  从源码还原页面地址: {source_ref}")
+            else:
+                html, err = fetch_html(lp, page)
+                source_ref = page
             if not html:
                 self.log(f"  失败: {err}")
                 continue
             title, og = extract_page_meta(html)
-            vids = extract_videos(html, page)
+            vids = extract_videos(html, source_ref)
             self.log(f"  发现 {len(vids)} 个视频，网页标题：{title[:36]}")
             for vi, v in enumerate(vids, 1):
                 tag = hashlib.md5(v.encode("utf-8")).hexdigest()[:12]
                 vt = title if len(vids) == 1 else f"{title} [{vi}]"
-                it = {"url": v, "source": page, "title": vt, "selected": True,
+                it = {"url": v, "source": source_ref, "title": vt, "selected": True,
                       "duration": 0, "duration_str": "--:--", "thumb": None,
                       "tag": tag, "og": og, "fmt": "MP4",
                       "status": "", "no": len(self.items) + 1}
@@ -1368,7 +1420,7 @@ class App:
                 self.msg_q.put(("refresh",))
                 # 探测封面与时长
                 self.log(f"  探测封面 {added+1}: {vt[:30]}")
-                dur, thumb = probe_video(v, page, og, tag)
+                dur, thumb = probe_video(v, source_ref, og, tag)
                 is_m3u8 = v.lower().split("?")[0].endswith(".m3u8")
                 fmt_label = "HLS→MP4" if is_m3u8 else ("MP4" if v.lower().split("?")[0].endswith(".mp4") else "转MP4")
                 self.msg_q.put(("meta", idx, dur, thumb, fmt_label))
