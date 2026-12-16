@@ -46,7 +46,7 @@ SSL_CTX = ssl.create_default_context()
 SSL_CTX.check_hostname = False
 SSL_CTX.verify_mode = ssl.CERT_NONE
 
-APP_TITLE = "网页识别下载器(v1.1.0 断点测试版)"
+APP_TITLE = "网页识别下载器(v1.1.0)"
 THUMB_MAX = (380, 440)          # 封面缩略图最大尺寸
 COVER_FIT = (400, 460)          # 界面预览框上限（显示时按此比例缩放，支持放大旧缓存）
 THUMB_DIRNAME = "thumbs"        # 缩略图缓存目录
@@ -571,16 +571,29 @@ def fetch_html(lp_path, url, timeout=90):
     proxy = detect_proxy()
     if proxy:
         cmd += ["--http-proxy", proxy]
+    html, err = "", ""
     try:
         proc = subprocess.run(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             timeout=timeout, creationflags=NO_WIN,
         )
-        return proc.stdout.decode("utf-8", "replace"), proc.stderr.decode("utf-8", "replace")
+        html = proc.stdout.decode("utf-8", "replace")
+        err = proc.stderr.decode("utf-8", "replace")
     except subprocess.TimeoutExpired:
-        return "", "TIMEOUT"
+        err = "TIMEOUT"
     except Exception as e:
-        return "", str(e)
+        err = str(e)
+    # Lightpanda 处理某些页面（Vue SSR + 畸形 script）会段错误崩溃，
+    # stdout 为空导致识别 0 个视频。此时用系统 curl 兜底抓 HTML。
+    if not html.strip() and re.match(r"^https?://", url, re.I):
+        try:
+            if CURL:
+                html = _curl_bytes(url, "", timeout).decode("utf-8", "replace")
+                if html.strip():
+                    err = (err + " | curl兜底成功").strip(" |")
+        except Exception as e:
+            err = (err + f" | curl兜底失败: {e}").strip(" |")
+    return html, err
 
 
 def is_local_source(value):
