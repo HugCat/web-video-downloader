@@ -1066,11 +1066,11 @@ class App:
         ttk.Button(row1, text="选择文件夹", command=self.pick_dir).pack(side="left", padx=2)
         ttk.Label(row1, text="同时下载:", padding=(12, 0, 2, 0)).pack(side="left")
         try:
-            workers = max(1, min(10, int(os.environ.get("VG_CONCURRENT", "3"))))
+            workers = max(1, min(50, int(os.environ.get("VG_CONCURRENT", "3"))))
         except ValueError:
             workers = 3
         self.concurrent_var = tk.IntVar(value=workers)
-        ttk.Spinbox(row1, from_=1, to=10, width=4, textvariable=self.concurrent_var).pack(side="left")
+        ttk.Spinbox(row1, from_=1, to=50, width=4, textvariable=self.concurrent_var).pack(side="left")
         ttk.Label(row1, text="个视频").pack(side="left", padx=(2, 0))
         self.dl_btn = ttk.Button(row1, text="下载选中项", command=self.start_download)
         self.dl_btn.pack(side="left", padx=(14, 4))
@@ -1486,7 +1486,7 @@ class App:
             return
         os.makedirs(outdir, exist_ok=True)
         try:
-            workers = max(1, min(10, int(self.concurrent_var.get())))
+            workers = max(1, min(50, int(self.concurrent_var.get())))
         except (ValueError, tk.TclError):
             workers = 3
         workers = min(workers, len(sel))
