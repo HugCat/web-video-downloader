@@ -11,8 +11,6 @@ import os
 import re
 import sys
 import json
-import atexit
-import datetime
 import queue
 import ssl
 import shutil
@@ -46,7 +44,7 @@ SSL_CTX = ssl.create_default_context()
 SSL_CTX.check_hostname = False
 SSL_CTX.verify_mode = ssl.CERT_NONE
 
-APP_TITLE = "网页识别下载器(v1.1.0)"
+APP_TITLE = "网页识别下载器(v1.2.0)"
 THUMB_MAX = (380, 440)          # 封面缩略图最大尺寸
 COVER_FIT = (400, 460)          # 界面预览框上限（显示时按此比例缩放，支持放大旧缓存）
 THUMB_DIRNAME = "thumbs"        # 缩略图缓存目录
@@ -140,37 +138,6 @@ def thumbs_dir():
     d = os.path.join(app_dir(), THUMB_DIRNAME)
     os.makedirs(d, exist_ok=True)
     return d
-
-
-# ---------------- 设置记忆（配置文件存程序目录，便携解压后照样生效） ----------------
-SETTINGS_NAME = "settings.json"
-
-def settings_path():
-    return os.path.join(app_dir(), SETTINGS_NAME)
-
-
-def load_settings():
-    """读取上次保存的设置；任何异常都回退为默认值。"""
-    defaults = {"remember": True, "outdir": "", "last_exit": ""}
-    try:
-        p = settings_path()
-        if os.path.isfile(p):
-            with open(p, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data, dict):
-                defaults.update({k: data[k] for k in defaults if k in data})
-    except Exception:
-        pass
-    return defaults
-
-
-def save_settings(data):
-    try:
-        with open(settings_path(), "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-        return True
-    except Exception:
-        return False
 
 
 # ---------------- 通用 JS Packer/eval 静态解码 ----------------
@@ -1016,21 +983,14 @@ class App:
         self.items = []           # dict: url, source, title, selected, duration, thumb, tag
         self.lp_path = find_lightpanda()
         self.ff_path = find_ffmpeg()
-        # ---- 读取上次设置 ----
-        self.settings = load_settings()
-        self.remember_var = tk.BooleanVar(value=bool(self.settings.get("remember", True)))
-        self.last_exit = self.settings.get("last_exit", "")
-        _saved_outdir = self.settings.get("outdir", "")
-        _default_outdir = os.path.join(app_dir(), "downloads")
-        self.outdir = tk.StringVar(value=(_saved_outdir if self.remember_var.get() and _saved_outdir
-                                          else _default_outdir))
+        # 下载目录固定为程序目录下的 downloads（已移除"记住上次设置"）
+        self.outdir = tk.StringVar(value=os.path.join(app_dir(), "downloads"))
         self._cur_thumb = None    # 防止 PhotoImage 被 GC
-        self.clip_watch = False   # 剪贴板自动识别开关
+        self.clip_watch = True    # 剪贴板自动识别开关（默认开启）
         self._last_clip = ""      # 上一次读到的剪贴板内容
         self._build_ui()
-        # 关闭窗口时记住退出时间与当前设置（atexit 兜底，防非正常关闭漏存）
-        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
-        atexit.register(self._save_settings)
+        # 剪贴板默认开启：先记录当前内容，避免把开机前复制的旧网址误加进来
+        self._last_clip = self._clipboard_text()
         self.root.after(100, self._drain_queue)
         self.root.after(800, self._poll_clipboard)
 
@@ -1041,10 +1001,7 @@ class App:
         self.prog = ttk.Progressbar(pb, mode="determinate")
         self.prog.pack(fill="x")
 
-        _init_status = "就绪"
-        if self.last_exit:
-            _init_status += f"　|　上次退出：{self.last_exit}"
-        self.status = tk.StringVar(value=_init_status)
+        self.status = tk.StringVar(value="就绪")
         ttk.Label(self.root, textvariable=self.status, anchor="w",
                   padding=(10, 4)).pack(side="bottom", fill="x")
 
@@ -1083,11 +1040,9 @@ class App:
         self.topmost = False
         self.top_btn = ttk.Button(row2, text="总在最前：关", command=self.toggle_topmost)
         self.top_btn.pack(side="left")
-        self.clip_btn = ttk.Button(row2, text="剪贴板监听：关", command=self.toggle_clipboard)
+        self.clip_btn = ttk.Button(row2, text="剪贴板监听：开", command=self.toggle_clipboard)
         self.clip_btn.pack(side="left", padx=6)
-        ttk.Checkbutton(row2, text="记住上次设置", variable=self.remember_var,
-                        command=self._on_remember_changed).pack(side="left", padx=6)
-        ttk.Label(row2, text="浏览器与 ffmpeg 自动查找；复制的网址会自动粘贴到下方网址框",
+        ttk.Label(row2, text="浏览器与 ffmpeg 自动查找；复制的网址会自动粘贴到下方网址框；双击已下载项可用系统播放器打开",
                   foreground="#555").pack(side="left", padx=10)
 
         f1 = ttk.LabelFrame(self.root, text="① 输入网址（每行一个）", padding=8)
@@ -1145,6 +1100,7 @@ class App:
         self.tree.bind("<Button-1>", self.toggle_sel)
         self.tree.bind("<Motion>", self._on_tree_motion)
         self.tree.bind("<<TreeviewSelect>>", self.on_select)
+        self.tree.bind("<Double-1>", self.on_double_click)
         bf = ttk.Frame(left)
         bf.pack(fill="x", pady=4)
         ttk.Button(bf, text="全选", command=lambda: self.select_all(True)).pack(side="left")
@@ -1171,34 +1127,6 @@ class App:
         ttk.Label(right, textvariable=self.cover_meta, foreground="#0a7", wraplength=380,
                   font=("Microsoft YaHei UI", 10)).pack(fill="x", padx=6, pady=(2, 0))
         paned.add(right, weight=2)
-
-    # ---------- 设置记忆 ----------
-    def _on_remember_changed(self):
-        """关掉记忆时立即清空已保存的设置；开启时立刻存一份当前状态。"""
-        if self.remember_var.get():
-            self._save_settings()
-        else:
-            save_settings({"remember": False})
-        on = "开" if self.remember_var.get() else "关"
-        self.status.set(f"记住上次设置：{on}（退出时保存下载地址与退出时间）")
-
-    def _save_settings(self):
-        try:
-            if not self.remember_var.get():
-                save_settings({"remember": False})
-                return
-            data = {
-                "remember": True,
-                "outdir": self.outdir.get().strip(),
-                "last_exit": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            }
-            save_settings(data)
-        except Exception:
-            pass
-
-    def on_close(self):
-        self._save_settings()
-        self.root.destroy()
 
     # ---------- UI helpers ----------
     def toggle_topmost(self):
@@ -1274,8 +1202,6 @@ class App:
         d = filedialog.askdirectory(title="选择下载文件夹")
         if d:
             self.outdir.set(d)
-            if self.remember_var.get():
-                self._save_settings()  # 选完即存，异常退出也不丢失
 
     def toggle_sel(self, event):
         iid = self.tree.identify_row(event.y)
@@ -1311,6 +1237,36 @@ class App:
         idx = int(sel[0]) - 1
         if 0 <= idx < len(self.items):
             self._show_cover(self.items[idx])
+
+    def on_double_click(self, event):
+        """双击已下载成功的项：调用系统默认播放器打开对应 MP4。"""
+        iid = self.tree.identify_row(event.y)
+        if not iid:
+            return
+        idx = int(iid) - 1
+        if not (0 <= idx < len(self.items)):
+            return
+        it = self.items[idx]
+        if it.get("status") != "成功":
+            self.status.set("该项尚未下载成功，无法打开")
+            return
+        path = it.get("saved_path", "")
+        if not path or not os.path.isfile(path):
+            self.status.set("找不到已下载的文件，可能已被移动或删除")
+            return
+        try:
+            os.startfile(path)   # Windows：用系统默认关联程序打开
+            self.status.set(f"已用系统播放器打开：{os.path.basename(path)}")
+        except Exception as e:
+            # 非 Windows 或 startfile 失败时退回 xdg-open / open
+            try:
+                if sys.platform == "darwin":
+                    subprocess.Popen(["open", path])
+                else:
+                    subprocess.Popen(["xdg-open", path])
+                self.status.set(f"已用系统播放器打开：{os.path.basename(path)}")
+            except Exception:
+                self.status.set(f"打开失败：{e}")
 
     def select_all(self, val):
         for it in self.items:
@@ -1559,6 +1515,7 @@ class App:
                     raise
             self.msg_q.put(("log", f"[{label}] 已保存: {out}"))
             it["status"] = "成功"
+            it["saved_path"] = out   # 供双击用系统默认播放器打开
             self.msg_q.put(("refresh",))
             return True
         except Exception as e:
