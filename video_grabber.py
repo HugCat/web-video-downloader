@@ -1274,12 +1274,24 @@ class App:
         p = filedialog.askopenfilename(title="选择 lightpanda.exe",
                                        filetypes=[("lightpanda", "lightpanda.exe"), ("all", "*.*")])
         if p:
-            self.lp_var.set(p)
+            # Windows 下 Tk 对话框返回 "/" 分隔路径，统一成系统标准的 "\"
+            self.lp_var.set(os.path.normpath(p))
 
     def pick_dir(self):
         d = filedialog.askdirectory(title="选择下载文件夹")
         if d:
-            self.outdir.set(d)
+            # Windows 下 Tk 对话框返回 "E:/2" 这类正斜杠路径，统一成 "E:\2"
+            self.outdir.set(os.path.normpath(d))
+
+    def _get_outdir(self):
+        """读取并规范化下载目录；手输正斜杠时也会同步回输入框。"""
+        raw = self.outdir.get().strip()
+        if not raw:
+            return ""
+        norm = os.path.normpath(raw)
+        if norm != raw:
+            self.outdir.set(norm)
+        return norm
 
     def toggle_sel(self, event):
         iid = self.tree.identify_row(event.y)
@@ -1449,7 +1461,7 @@ class App:
         idx, it = self._ctx_item()
         if it is None or it.get("status") in ("下载中", "重试中", "已暂停"):
             return
-        outdir = self.outdir.get().strip()
+        outdir = self._get_outdir()
         if not outdir:
             messagebox.showwarning("提示", "请先选择下载文件夹")
             return
@@ -1718,7 +1730,7 @@ class App:
         if not sel:
             messagebox.showwarning("提示", "请先勾选至少一个视频")
             return
-        outdir = self.outdir.get().strip()
+        outdir = self._get_outdir()
         if not outdir:
             messagebox.showwarning("提示", "请选择下载文件夹")
             return
@@ -1841,7 +1853,7 @@ class App:
         it = self.items[idx]
         if it.get("status") != "失败":
             return
-        outdir = self.outdir.get().strip()
+        outdir = self._get_outdir()
         if not outdir:
             messagebox.showwarning("提示", "请先选择下载文件夹")
             return
