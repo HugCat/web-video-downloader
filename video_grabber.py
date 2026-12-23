@@ -44,7 +44,7 @@ SSL_CTX = ssl.create_default_context()
 SSL_CTX.check_hostname = False
 SSL_CTX.verify_mode = ssl.CERT_NONE
 
-APP_TITLE = "网页识别下载器(v1.2.0)"
+APP_TITLE = "网页识别下载器(v1.2.1 右键菜单测试版)"
 THUMB_MAX = (380, 440)          # 封面缩略图最大尺寸
 COVER_FIT = (400, 460)          # 界面预览框上限（显示时按此比例缩放，支持放大旧缓存）
 THUMB_DIRNAME = "thumbs"        # 缩略图缓存目录
@@ -749,38 +749,61 @@ def download_m3u8(url, dest, referer, msg_q, stop_evt):
     seq_m = re.search(r"#EXT-X-MEDIA-SEQUENCE:(\d+)", manifest)
     media_seq = int(seq_m.group(1)) if seq_m else 0
     total = len(segs)
-    msg_q.put(("progress", 0, total))
+    ctrl = stop_evt if isinstance(stop_evt, TaskControl) else None
+    seg_offset = min(ctrl.seg_offset, total) if ctrl else 0
+    msg_q.put(("progress", seg_offset, total))
 
-    with open(out, "wb") as f:
-        if is_fmp4:
+    with open(out, "ab" if seg_offset > 0 else "wb") as f:
+        if seg_offset == 0 and is_fmp4:
             uri_m = re.search(r'URI="([^"]+)"', map_m.group(1))
             if uri_m:
                 init = _get_bytes(urljoin(url, uri_m.group(1)), referer)
                 if "METHOD=AES-128" in map_m.group(1):
                     init = _decrypt(init, method, key, iv, media_seq, 0)
                 f.write(init)
-        for i, seg in enumerate(segs):
-            if stop_evt.is_set():
-                raise RuntimeError("已取消")
-            data = _get_bytes(urljoin(url, seg), referer)
+        for i in range(seg_offset, total):
+            _pause_and_stop(stop_evt)
+            data = _get_bytes(urljoin(url, segs[i]), referer)
             f.write(_decrypt(data, method, key, iv, media_seq, i))
+            f.flush()
+            if ctrl is not None:
+                ctrl.seg_offset = i + 1
             msg_q.put(("progress", i + 1, total))
     return out
 
 
 def download_direct(url, dest, referer, msg_q, stop_evt):
-    req = urllib.request.Request(url, headers=browser_headers(url, referer))
-    with urllib.request.urlopen(req, timeout=60, context=SSL_CTX) as resp, open(dest, "wb") as f:
-        total = int(resp.headers.get("Content-Length") or 0)
-        done = 0
+    """直链下载；TaskControl 时支持暂停等待与 HTTP Range 断点续传。"""
+    ctrl = stop_evt if isinstance(stop_evt, TaskControl) else None
+    done = ctrl.byte_offset if ctrl else 0
+    headers = browser_headers(url, referer)
+    if done > 0:
+        headers["Range"] = f"bytes={done}-"
+    try:
+        resp = urllib.request.urlopen(
+            urllib.request.Request(url, headers=headers), timeout=60, context=SSL_CTX)
+    except urllib.error.HTTPError as e:
+        if done > 0 and e.code in (400, 416, 501):
+            # 服务器不支持 Range：从头重下
+            done = 0
+            if ctrl is not None:
+                ctrl.byte_offset = 0
+            resp = urllib.request.urlopen(
+                urllib.request.Request(url, headers=browser_headers(url, referer)),
+                timeout=60, context=SSL_CTX)
+        else:
+            raise
+    with resp, open(dest, "ab" if done > 0 else "wb") as f:
+        total = int(resp.headers.get("Content-Length") or 0) + done
         while True:
-            if stop_evt.is_set():
-                raise RuntimeError("已取消")
+            _pause_and_stop(stop_evt)
             chunk = resp.read(262144)
             if not chunk:
                 break
             f.write(chunk)
             done += len(chunk)
+            if ctrl is not None:
+                ctrl.byte_offset = done
             if total:
                 msg_q.put(("progress", done, total))
 
@@ -964,6 +987,57 @@ class TaggedQueue:
             self.q.put(msg)
 
 
+class TaskControl:
+    """单个下载任务的暂停 / 继续 / 停止控制，并记录断点偏移以支持续传。"""
+    def __init__(self, global_stop=None):
+        self.pause_evt = threading.Event()   # set = 暂停中
+        self.stop_evt = threading.Event()    # set = 已停止
+        self.wake_evt = threading.Event()    # 用于立即唤醒暂停等待
+        self.global_stop = global_stop
+        self.seg_offset = 0     # m3u8 已写分片数
+        self.byte_offset = 0    # 直链已写字节数
+        self.thread = None      # 该任务的下载线程（供重新下载判断）
+
+    def pause(self):
+        self.pause_evt.set()
+
+    def resume(self):
+        self.pause_evt.clear()
+        self.wake_evt.set()
+
+    def stop(self):
+        self.stop_evt.set()
+        self.pause_evt.clear()
+        self.wake_evt.set()
+
+    def is_paused(self):
+        return self.pause_evt.is_set()
+
+    def is_stopped(self):
+        return self.stop_evt.is_set() or (self.global_stop is not None and self.global_stop.is_set())
+
+    def check_stop(self):
+        if self.is_stopped():
+            raise RuntimeError("已停止")
+
+    def wait_if_paused(self):
+        self.check_stop()
+        while self.pause_evt.is_set():
+            self.check_stop()
+            self.wake_evt.wait(0.2)
+            self.wake_evt.clear()
+        self.check_stop()
+
+
+def _pause_and_stop(stop_evt):
+    """下载循环每步检查：兼容旧 threading.Event 与新 TaskControl。"""
+    if isinstance(stop_evt, TaskControl):
+        stop_evt.wait_if_paused()
+        stop_evt.check_stop()
+    elif stop_evt.is_set():
+        raise RuntimeError("已取消")
+
+
 class App:
     def __init__(self, root):
         self.root = root
@@ -1093,6 +1167,8 @@ class App:
         self.tree.tag_configure("ok", foreground="#0a7")
         self.tree.tag_configure("fail", foreground="#d00", font=("Microsoft YaHei UI", 9, "underline"))
         self.tree.tag_configure("running", foreground="#06c")
+        self.tree.tag_configure("paused", foreground="#e80")
+        self.tree.tag_configure("stopped", foreground="#888")
         sb = ttk.Scrollbar(left, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=sb.set)
         self.tree.pack(side="left", fill="both", expand=True)
@@ -1101,6 +1177,8 @@ class App:
         self.tree.bind("<Motion>", self._on_tree_motion)
         self.tree.bind("<<TreeviewSelect>>", self.on_select)
         self.tree.bind("<Double-1>", self.on_double_click)
+        self.tree.bind("<Button-3>", self.show_context_menu)
+        self._build_context_menu()
         bf = ttk.Frame(left)
         bf.pack(fill="x", pady=4)
         ttk.Button(bf, text="全选", command=lambda: self.select_all(True)).pack(side="left")
@@ -1238,15 +1316,8 @@ class App:
         if 0 <= idx < len(self.items):
             self._show_cover(self.items[idx])
 
-    def on_double_click(self, event):
-        """双击已下载成功的项：调用系统默认播放器打开对应 MP4。"""
-        iid = self.tree.identify_row(event.y)
-        if not iid:
-            return
-        idx = int(iid) - 1
-        if not (0 <= idx < len(self.items)):
-            return
-        it = self.items[idx]
+    def open_saved_video(self, it):
+        """调用系统默认播放器打开已下载成功的 MP4（双击与右键共用）。"""
         if it.get("status") != "成功":
             self.status.set("该项尚未下载成功，无法打开")
             return
@@ -1268,6 +1339,139 @@ class App:
             except Exception:
                 self.status.set(f"打开失败：{e}")
 
+    def on_double_click(self, event):
+        """双击列表项：已下载成功则用系统默认播放器打开。"""
+        iid = self.tree.identify_row(event.y)
+        if not iid:
+            return
+        idx = int(iid) - 1
+        if 0 <= idx < len(self.items):
+            self.open_saved_video(self.items[idx])
+
+    # ---------- 列表右键菜单 ----------
+    def _build_context_menu(self):
+        self.ctx_menu = tk.Menu(self.root, tearoff=0)
+        self.ctx_items = {}
+        for key, label, cmd in (
+            ("open", "打开文件", self.ctx_open_file),
+            ("pause", "暂停下载", self.ctx_pause),
+            ("resume", "继续下载", self.ctx_resume),
+            ("stop", "停止下载", self.ctx_stop),
+            ("redownload", "重新下载", self.ctx_redownload),
+        ):
+            self.ctx_menu.add_command(label=label, command=cmd)
+            self.ctx_items[key] = self.ctx_menu.index("end")
+        self._ctx_idx = -1
+
+    def show_context_menu(self, event):
+        iid = self.tree.identify_row(event.y)
+        if not iid:
+            return
+        idx = int(iid) - 1
+        if not (0 <= idx < len(self.items)):
+            return
+        self._ctx_idx = idx
+        self.tree.selection_set(iid)
+        it = self.items[idx]
+        st = it.get("status", "")
+        ctrl = it.get("ctrl")
+        path = it.get("saved_path", "")
+        # 按当前状态启用/禁用，保证操作逻辑自洽
+        can_open = (st == "成功" and bool(path) and os.path.isfile(path))
+        can_pause = (st in ("下载中", "重试中") and ctrl is not None and not ctrl.is_paused()
+                     and not ctrl.is_stopped())
+        can_resume = (st == "已暂停" and ctrl is not None and not ctrl.is_stopped())
+        can_stop = (st in ("下载中", "重试中", "已暂停") and ctrl is not None
+                    and not ctrl.is_stopped())
+        can_redown = (st in ("成功", "失败", "已停止", "") and not self.dl_stop.is_set())
+        for key, ok in (("open", can_open), ("pause", can_pause), ("resume", can_resume),
+                        ("stop", can_stop), ("redownload", can_redown)):
+            self.ctx_menu.entryconfigure(self.ctx_items[key],
+                                         state="normal" if ok else "disabled")
+        try:
+            self.ctx_menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            self.ctx_menu.grab_release()
+
+    def _ctx_item(self):
+        idx = self._ctx_idx
+        if 0 <= idx < len(self.items):
+            return idx, self.items[idx]
+        return -1, None
+
+    def ctx_open_file(self):
+        _, it = self._ctx_item()
+        if it is not None:
+            self.open_saved_video(it)
+
+    def ctx_pause(self):
+        idx, it = self._ctx_item()
+        if it is None:
+            return
+        ctrl = it.get("ctrl")
+        if it.get("status") not in ("下载中", "重试中") or ctrl is None:
+            return
+        ctrl.pause()
+        it["status"] = "已暂停"
+        self._refresh_tree()
+        self.status.set(f"已暂停第 {idx + 1} 项：{it.get('title', '')[:36]}")
+
+    def ctx_resume(self):
+        idx, it = self._ctx_item()
+        if it is None:
+            return
+        ctrl = it.get("ctrl")
+        if it.get("status") != "已暂停" or ctrl is None:
+            return
+        ctrl.resume()
+        it["status"] = "下载中"
+        self._refresh_tree()
+        self.status.set(f"继续下载第 {idx + 1} 项：{it.get('title', '')[:36]}")
+
+    def ctx_stop(self):
+        idx, it = self._ctx_item()
+        if it is None:
+            return
+        ctrl = it.get("ctrl")
+        if it.get("status") not in ("下载中", "重试中", "已暂停") or ctrl is None:
+            return
+        ctrl.stop()
+        it["status"] = "已停止"
+        self._refresh_tree()
+        self.status.set(f"已停止第 {idx + 1} 项：{it.get('title', '')[:36]}")
+
+    def ctx_redownload(self):
+        idx, it = self._ctx_item()
+        if it is None or it.get("status") in ("下载中", "重试中", "已暂停"):
+            return
+        outdir = self.outdir.get().strip()
+        if not outdir:
+            messagebox.showwarning("提示", "请先选择下载文件夹")
+            return
+        os.makedirs(outdir, exist_ok=True)
+        lp = self.lp_var.get().strip()
+        ff = self.ff_var.get().strip()
+        if not os.path.isfile(ff):
+            ff = find_ffmpeg() or ""
+        ctrl = TaskControl(self.dl_stop)
+        t = threading.Thread(target=self._redownload_worker,
+                             args=(it, outdir, lp, ff, idx, ctrl), daemon=True)
+        ctrl.thread = t
+        it["ctrl"] = ctrl
+        it["selected"] = True
+        it["status"] = "下载中"
+        it.pop("saved_path", None)
+        self._refresh_tree()
+        self.status.set(f"重新下载第 {idx + 1} 项：{it.get('title', '')[:36]}")
+        t.start()
+
+    def _redownload_worker(self, it, outdir, lp_path, ff, idx, ctrl):
+        seq = it.get("no", idx + 1)
+        ok = self._download_one(it, outdir, ff, seq, lp_path,
+                                f"重下{idx + 1}", ctrl=ctrl, overwrite=True)
+        self.msg_q.put(("retry_done", f"第 {idx + 1} 项重新下载{'成功' if ok else '失败'}："
+                                      f"{it.get('title', '')[:36]}"))
+
     def select_all(self, val):
         for it in self.items:
             it["selected"] = val
@@ -1281,6 +1485,10 @@ class App:
                 st_txt, tag = "✓ 成功", "ok"
             elif status == "失败":
                 st_txt, tag = "失败·点击重试", "fail"
+            elif status == "已暂停":
+                st_txt, tag = "已暂停", "paused"
+            elif status == "已停止":
+                st_txt, tag = "已停止", "stopped"
             elif status == "重试中" or status == "下载中":
                 st_txt, tag = "下载中…", "running"
             else:
@@ -1460,33 +1668,51 @@ class App:
 
     def cancel_download(self):
         self.dl_stop.set()
+        # 唤醒所有暂停中的单项任务，使它们检查全局停止并退出
+        for it in self.items:
+            ctrl = it.get("ctrl")
+            if ctrl is not None:
+                ctrl.stop()
         self.status.set("正在取消下载…")
         self.cancel_btn.configure(state="disabled")
 
-    def _download_one(self, it, outdir, ff, seq, lp_path, label, force_refresh=False):
+    def _download_one(self, it, outdir, ff, seq, lp_path, label, force_refresh=False,
+                      ctrl=None, overwrite=False):
         """下载单个视频并写回状态。返回 True/False。
         seq 用 item 的全局序号（no），保证重试与首次下载文件名一致；
-        force_refresh=True 时先重新解析网页拿最新链接再下载（供失败重试用）。"""
+        force_refresh=True 时先重新解析网页拿最新链接再下载（供失败重试用）；
+        ctrl 为该任务独立控制（暂停/继续/停止），None 时新建；
+        overwrite=True 时覆盖已有同名 MP4（供右键"重新下载"）。"""
         qtag = TaggedQueue(self.msg_q, seq)
         title = it.get("title", "")
         url = it["url"]
+        if ctrl is None:
+            ctrl = TaskControl(self.dl_stop)
+        it["ctrl"] = ctrl
         it["status"] = "下载中"
+        it.pop("saved_path", None)
         self.msg_q.put(("refresh",))
         self.msg_q.put(("log", f"[{label}] 开始下载: {title[:42]}"))
 
         name = safe_filename_from_title(title, url, seq)
         final = os.path.join(outdir, name)
         if os.path.exists(final):
-            final = os.path.join(outdir, f"{os.path.splitext(name)[0]}_{seq}.mp4")
+            if overwrite:
+                try:
+                    os.remove(final)
+                except OSError:
+                    pass
+            else:
+                final = os.path.join(outdir, f"{os.path.splitext(name)[0]}_{seq}.mp4")
 
         def do_download(u):
             is_m3u8 = u.lower().split("?")[0].endswith(".m3u8")
             if is_m3u8:
-                raw = download_m3u8(u, final, it["source"], qtag, self.dl_stop)
+                raw = download_m3u8(u, final, it["source"], qtag, ctrl)
             else:
                 ext = os.path.splitext(urlparse(u).path)[1].lower() or ".mp4"
                 raw = os.path.join(outdir, f"_tmp_{seq}{ext}")
-                download_direct(u, raw, it["source"], qtag, self.dl_stop)
+                download_direct(u, raw, it["source"], qtag, ctrl)
             return convert_to_mp4(raw, final, ff)
 
         try:
@@ -1515,16 +1741,22 @@ class App:
                     raise
             self.msg_q.put(("log", f"[{label}] 已保存: {out}"))
             it["status"] = "成功"
-            it["saved_path"] = out   # 供双击用系统默认播放器打开
+            it["saved_path"] = out   # 供双击/右键用系统默认播放器打开
+            it["ctrl"] = None
             self.msg_q.put(("refresh",))
             return True
         except Exception as e:
-            if self.dl_stop.is_set():
-                self.msg_q.put(("log", f"[{label}] 已取消"))
-                it["status"] = ""  # 取消回到待下载
+            if ctrl.is_stopped():
+                if self.dl_stop.is_set():
+                    self.msg_q.put(("log", f"[{label}] 已取消"))
+                    it["status"] = ""  # 全局取消回到待下载
+                else:
+                    self.msg_q.put(("log", f"[{label}] 已停止"))
+                    it["status"] = "已停止"
             else:
                 self.msg_q.put(("log", f"[{label}] 失败: {e}"))
                 it["status"] = "失败"
+            it["ctrl"] = None
             self.msg_q.put(("refresh",))
             return False
 
