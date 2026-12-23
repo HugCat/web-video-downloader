@@ -1361,6 +1361,9 @@ class App:
         ):
             self.ctx_menu.add_command(label=label, command=cmd)
             self.ctx_items[key] = self.ctx_menu.index("end")
+        self.ctx_menu.add_separator()
+        self.ctx_menu.add_command(label="复制来源网页链接", command=self.ctx_copy_source)
+        self.ctx_items["copy_source"] = self.ctx_menu.index("end")
         self._ctx_idx = -1
 
     def show_context_menu(self, event):
@@ -1384,8 +1387,10 @@ class App:
         can_stop = (st in ("下载中", "重试中", "已暂停") and ctrl is not None
                     and not ctrl.is_stopped())
         can_redown = (st in ("成功", "失败", "已停止", "") and not self.dl_stop.is_set())
+        can_copy = bool(str(it.get("source", "")).strip())
         for key, ok in (("open", can_open), ("pause", can_pause), ("resume", can_resume),
-                        ("stop", can_stop), ("redownload", can_redown)):
+                        ("stop", can_stop), ("redownload", can_redown),
+                        ("copy_source", can_copy)):
             self.ctx_menu.entryconfigure(self.ctx_items[key],
                                          state="normal" if ok else "disabled")
         try:
@@ -1464,6 +1469,75 @@ class App:
         self._refresh_tree()
         self.status.set(f"重新下载第 {idx + 1} 项：{it.get('title', '')[:36]}")
         t.start()
+
+    @staticmethod
+    def _set_clipboard_text(text):
+        """写入系统剪贴板；Windows 下直写 Win32 剪贴板，确保程序退出后仍保留。"""
+        if sys.platform == "win32":
+            try:
+                import ctypes
+                from ctypes import wintypes
+                user32 = ctypes.WinDLL("user32", use_last_error=True)
+                kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                user32.OpenClipboard.argtypes = [wintypes.HWND]
+                user32.OpenClipboard.restype = wintypes.BOOL
+                user32.EmptyClipboard.argtypes = []
+                user32.EmptyClipboard.restype = wintypes.BOOL
+                user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+                user32.SetClipboardData.restype = wintypes.HANDLE
+                user32.CloseClipboard.argtypes = []
+                user32.CloseClipboard.restype = wintypes.BOOL
+                kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+                kernel32.GlobalAlloc.restype = wintypes.HANDLE
+                kernel32.GlobalLock.argtypes = [wintypes.HANDLE]
+                kernel32.GlobalLock.restype = ctypes.c_void_p
+                kernel32.GlobalUnlock.argtypes = [wintypes.HANDLE]
+                kernel32.GlobalUnlock.restype = wintypes.BOOL
+                data = (text + "\0").encode("utf-16-le")
+                hmem = kernel32.GlobalAlloc(0x0002, len(data))  # GMEM_MOVEABLE
+                if not hmem:
+                    raise OSError("GlobalAlloc failed")
+                ptr = kernel32.GlobalLock(hmem)
+                if not ptr:
+                    raise OSError("GlobalLock failed")
+                try:
+                    ctypes.memmove(ptr, data, len(data))
+                finally:
+                    kernel32.GlobalUnlock(hmem)
+                if not user32.OpenClipboard(None):
+                    raise OSError("OpenClipboard failed")
+                try:
+                    user32.EmptyClipboard()
+                    if not user32.SetClipboardData(13, hmem):  # CF_UNICODETEXT
+                        raise OSError("SetClipboardData failed")
+                    hmem = None  # 所有权已交给系统，不要释放
+                finally:
+                    user32.CloseClipboard()
+                return True
+            except Exception:
+                pass
+        return False
+
+    def ctx_copy_source(self):
+        """复制该视频对应的来源网页链接（任何下载状态下均可复制）。"""
+        _, it = self._ctx_item()
+        if it is None:
+            return
+        url = str(it.get("source", "")).strip()
+        if not url:
+            self.status.set("该项没有可复制的来源网页链接")
+            return
+        if not self._set_clipboard_text(url):
+            try:
+                self.root.clipboard_clear()
+                self.root.clipboard_append(url)
+                self.root.update_idletasks()
+            except Exception as e:
+                self.status.set(f"复制失败：{e}")
+                return
+        # 避免剪贴板自动监听把刚复制的来源链接误当作新网址回填到输入框
+        self._last_clip = url
+        self.status.set(f"已复制来源网页链接：{url[:80]}")
 
     def _redownload_worker(self, it, outdir, lp_path, ff, idx, ctrl):
         seq = it.get("no", idx + 1)
