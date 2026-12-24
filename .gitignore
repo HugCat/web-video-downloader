@@ -5,6 +5,8 @@ thumbs/
 backup/
 build/
 dist/
+settings.json
+settings.json.tmp
 *.spec
 _lightpanda-*
 _zipverify_*

@@ -140,6 +140,47 @@ def thumbs_dir():
     return d
 
 
+# 仅保存上次选择的下载目录（不恢复 v1.2.0 已移除的其他设置项）
+SETTINGS_NAME = "settings.json"
+
+
+def settings_path():
+    return os.path.join(app_dir(), SETTINGS_NAME)
+
+
+def load_download_dir():
+    """读取上次保存的下载目录；无配置、损坏或目录不存在时返回空字符串。"""
+    try:
+        p = settings_path()
+        if os.path.isfile(p):
+            with open(p, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                saved = data.get("outdir")
+                if isinstance(saved, str) and saved.strip():
+                    norm = os.path.normpath(saved.strip())
+                    if os.path.isabs(norm) and os.path.isdir(norm):
+                        return norm
+    except Exception:
+        pass
+    return ""
+
+
+def save_download_dir(path):
+    """保存下载目录；写失败不影响主流程。"""
+    try:
+        raw = str(path).strip()
+        if not raw:
+            return
+        norm = os.path.normpath(raw)
+        tmp = settings_path() + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"outdir": norm}, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, settings_path())
+    except Exception:
+        pass
+
+
 # ---------------- 通用 JS Packer/eval 静态解码 ----------------
 # 很多站点把播放地址写成 Dean Edwards Packer 形式：
 #   eval(function(p,a,c,k,e,d){...}('...',16,16,'k1|k2|...'.split('|'),0,{}))
@@ -1057,8 +1098,8 @@ class App:
         self.items = []           # dict: url, source, title, selected, duration, thumb, tag
         self.lp_path = find_lightpanda()
         self.ff_path = find_ffmpeg()
-        # 下载目录固定为程序目录下的 downloads（已移除"记住上次设置"）
-        self.outdir = tk.StringVar(value=os.path.join(app_dir(), "downloads"))
+        # 优先恢复上次选择的下载目录，否则默认程序目录下的 downloads
+        self.outdir = tk.StringVar(value=load_download_dir() or os.path.join(app_dir(), "downloads"))
         self._cur_thumb = None    # 防止 PhotoImage 被 GC
         self.clip_watch = True    # 剪贴板自动识别开关（默认开启）
         self._last_clip = ""      # 上一次读到的剪贴板内容
@@ -1281,16 +1322,19 @@ class App:
         d = filedialog.askdirectory(title="选择下载文件夹")
         if d:
             # Windows 下 Tk 对话框返回 "E:/2" 这类正斜杠路径，统一成 "E:\2"
-            self.outdir.set(os.path.normpath(d))
+            norm = os.path.normpath(d)
+            self.outdir.set(norm)
+            save_download_dir(norm)
 
     def _get_outdir(self):
-        """读取并规范化下载目录；手输正斜杠时也会同步回输入框。"""
+        """读取并规范化下载目录；手输正斜杠时也会同步回输入框并记住。"""
         raw = self.outdir.get().strip()
         if not raw:
             return ""
         norm = os.path.normpath(raw)
         if norm != raw:
             self.outdir.set(norm)
+        save_download_dir(norm)
         return norm
 
     def toggle_sel(self, event):
