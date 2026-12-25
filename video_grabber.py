@@ -17,6 +17,7 @@ import shutil
 import hashlib
 import threading
 import subprocess
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlparse
@@ -37,6 +38,12 @@ try:
     HAS_AES = True
 except ImportError:
     HAS_AES = False
+try:
+    import ffdl_parser as FFDL
+    HAS_FFDL = True
+except ImportError:
+    FFDL = None
+    HAS_FFDL = False
 
 # 这类站点的 TLS 证书常常过期/自签，跳过校验（与 Lightpanda 的
 # --insecure-disable-tls-host-verification 行为一致）
@@ -44,7 +51,9 @@ SSL_CTX = ssl.create_default_context()
 SSL_CTX.check_hostname = False
 SSL_CTX.verify_mode = ssl.CERT_NONE
 
-APP_TITLE = "网页识别下载器(v1.2.1)"
+APP_TITLE = "网页识别下载器(v1.3.0 测试版)"
+# 站点 JS PoW 通关后获得的 Cookie，按 host 保存，供后续 m3u8/key 请求复用
+POW_COOKIES = {}
 THUMB_MAX = (380, 440)          # 封面缩略图最大尺寸
 COVER_FIT = (400, 460)          # 界面预览框上限（显示时按此比例缩放，支持放大旧缓存）
 THUMB_DIRNAME = "thumbs"        # 缩略图缓存目录
@@ -87,7 +96,27 @@ def browser_headers(target="", referer=""):
         headers["Referer"] = referer
     if origin:
         headers["Origin"] = origin
+    # 复用站点 JS PoW 通关后获得的 Cookie（按 host 精确/子域匹配）
+    ck = _pow_cookie_for(target)
+    if ck:
+        headers["Cookie"] = ck
     return headers
+
+
+def _pow_cookie_for(target):
+    """按 host 取已保存的 PoW Cookie，不影响第三方 CDN。"""
+    if not POW_COOKIES or not target:
+        return ""
+    try:
+        host = (urlparse(target).netloc or "").lower().split(":")[0]
+    except Exception:
+        return ""
+    if not host:
+        return ""
+    for domain, cookie in POW_COOKIES.items():
+        if host == domain or host.endswith("." + domain):
+            return cookie
+    return ""
 
 
 # --noconsole 打包后，子进程若不隐藏控制台，Windows 会为每个 ffmpeg/lightpanda
@@ -545,6 +574,100 @@ def extract_videos(html, base_url):
     return out
 
 
+# ---------------- 分辨率识别与同源多档合并（v1.3.0） ----------------
+RES_IN_PATH_RE = re.compile(r"(?:^|[/\-_.])(360|480|540|720|1080|1440|2160)p(?:[/\-_.]|$)", re.I)
+MASTER_NAME_RE = re.compile(r"(?:^|[/\-_])(?:playlist|index|master)\.m3u8(?:\?|$)", re.I)
+
+
+def url_resolution(url):
+    """从 URL 路径识别清晰度标签（如 '1080p'）；不能判断返回 ''。"""
+    m = RES_IN_PATH_RE.search(urlparse(url).path)
+    return (m.group(1) + "p") if m else ""
+
+
+def variant_group_key(url):
+    """同源多档归组键：同主机、去掉分辨率段与主清单文件名后的公共路径。"""
+    p = urlparse(url)
+    path = RES_IN_PATH_RE.sub("/", p.path)
+    path = re.sub(r"/(?:video|playlist|index|master)\.m3u8$", "", path, flags=re.I)
+    path = re.sub(r"/{2,}", "/", path).rstrip("/")
+    return (p.netloc.lower(), path)
+
+
+def parse_hls_levels(url, referer="", timeout=10):
+    """请求 HLS 主清单，返回 [(height, 'WxH', abs_url), ...]；非主清单返回 []。"""
+    try:
+        man = _get_bytes(url, referer, timeout=timeout, retries=0).decode("utf-8", "replace")
+    except Exception:
+        return []
+    if "#EXT-X-STREAM-INF" not in man:
+        return []
+    lines = [ln.strip() for ln in man.splitlines() if ln.strip()]
+    levels = []
+    for i, ln in enumerate(lines):
+        if ln.startswith("#EXT-X-STREAM-INF"):
+            rm = re.search(r"RESOLUTION=(\d+)x(\d+)", ln, re.I)
+            for nxt in lines[i + 1:]:
+                if nxt.startswith("#EXT-X-STREAM-INF"):
+                    break
+                if not nxt.startswith("#"):
+                    h = int(rm.group(2)) if rm else 0
+                    label = f"{rm.group(1)}x{rm.group(2)}" if rm else ""
+                    levels.append((h, label, urljoin(url, nxt)))
+                    break
+    return levels
+
+
+def select_video_variants(vids, referer="", log=None):
+    """将同源多档视频归组，默认保留最高档并输出清晰度标签。
+
+    返回 [(url, label), ...]，label 为空表示未识别出清晰度。
+    """
+    groups = {}
+    order = []
+    for u in vids:
+        key = variant_group_key(u)
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(u)
+
+    result = []
+    for key in order:
+        urls = groups[key]
+        res_items = [(int(url_resolution(u)[:-1]), url_resolution(u), u)
+                     for u in urls if url_resolution(u)]
+        masters = [u for u in urls if MASTER_NAME_RE.search(urlparse(u).path)]
+        # 同组多档时尝试展开主清单，看看是否有 URL 未标出的更高档位
+        master_levels = []
+        if len(urls) > 1 and masters and not res_items:
+            master_levels = parse_hls_levels(masters[0], referer)
+        if len(urls) > 1 and log:
+            log(f"  同源多档合并：{len(urls)} 条 → 1 条（按最高清晰度）")
+
+        if res_items:
+            res_items.sort(key=lambda x: x[0], reverse=True)
+            best_h, best_label, best_url = res_items[0]
+            # 主清单若实测有更高档，则优先保留主清单（下载时自动选最高子流）
+            if masters:
+                lv = parse_hls_levels(masters[0], referer)
+                if lv and max(x[0] for x in lv) > best_h:
+                    top = max(lv, key=lambda x: x[0])
+                    result.append((masters[0], f"最高{top[0]}p"))
+                    if log:
+                        log(f"  主清单含更高档 {top[0]}p，改保留主清单")
+                    continue
+            result.append((best_url, best_label))
+        elif masters:
+            lv = master_levels or parse_hls_levels(masters[0], referer)
+            label = f"最高{max(x[0] for x in lv)}p" if lv and max(x[0] for x in lv) > 0 else ""
+            result.append((masters[0], label))
+        else:
+            for u in urls:
+                result.append((u, ""))
+    return result
+
+
 def extract_page_meta(html_text):
     """提取网页标题（用于文件名）与 og:image（封面兜底）。"""
     title = ""
@@ -571,6 +694,36 @@ def detect_proxy():
         if v and not v.startswith("no_proxy"):
             return v
     return ""
+
+
+def _pow_challenge_info(html):
+    """识别 JS SHA-256 工作量证明挑战页，返回 (cookie名, 挑战串, 前缀) 或 None。"""
+    if not html or len(html) > 30000 or "sha256" not in html.lower():
+        return None
+    cm = re.search(r'var\s+c\s*=\s*["\']([0-9a-fA-F]+)["\']', html)
+    pm = re.search(r'slice\(0,\s*(\d+)\)\s*===\s*["\'](0+)["\']', html)
+    km = re.search(r'document\.cookie\s*=\s*["\']([A-Za-z0-9_]+)=', html)
+    if not (cm and pm and km):
+        return None
+    prefix = pm.group(2)
+    if len(prefix) > 6:
+        return None
+    return km.group(1), cm.group(1), prefix
+
+
+def _pow_solve(html, max_seconds=15, limit=50000000):
+    """本地穷举 SHA-256 求解 PoW 挑战，返回 (cookie名, 解) 或 None。"""
+    info = _pow_challenge_info(html)
+    if not info:
+        return None
+    name, challenge, prefix = info
+    t0 = time.time()
+    for n in range(limit):
+        if hashlib.sha256(f"{challenge}:{n}".encode()).hexdigest().startswith(prefix):
+            return name, str(n)
+        if n and n % 500000 == 0 and time.time() - t0 > max_seconds:
+            return None
+    return None
 
 
 def fetch_html(lp_path, url, timeout=90):
@@ -601,6 +754,32 @@ def fetch_html(lp_path, url, timeout=90):
                     err = (err + " | curl兜底成功").strip(" |")
         except Exception as e:
             err = (err + f" | curl兜底失败: {e}").strip(" |")
+    # v1.3.0：站点返回 JS PoW 挑战页（HTTP 403 Loading）时，本地求解并带 Cookie 重取
+    # Lightpanda 崩溃或 curl -f 在 403 处失败时，html 为空，需裸读一次响应体再判断
+    if re.match(r"^https?://", url, re.I) and CURL and not _pow_challenge_info(html):
+        if not html.strip() or "403" in err:
+            probe = _curl_probe(url, "", timeout).decode("utf-8", "replace")
+            if probe.strip():
+                html = probe
+    if _pow_challenge_info(html) and re.match(r"^https?://", url, re.I):
+        solved = _pow_solve(html)
+        host = (urlparse(url).netloc or "").lower().split(":")[0]
+        if solved:
+            name, val = solved
+            POW_COOKIES[host] = f"{name}={val}"
+            try:
+                if CURL:
+                    html = _curl_bytes(url, "", timeout).decode("utf-8", "replace")
+                else:
+                    req = urllib.request.Request(url, headers=browser_headers(url))
+                    with urllib.request.urlopen(req, timeout=timeout, context=SSL_CTX) as r:
+                        html = r.read().decode("utf-8", "replace")
+                err = (err + f" | PoW自动通关({name}={val})").strip(" |")
+            except Exception as e:
+                POW_COOKIES.pop(host, None)
+                err = (err + f" | PoW求解成功但重取失败: {e}").strip(" |")
+        else:
+            err = (err + " | 站点要求JS PoW验证，自动求解失败").strip(" |")
     return html, err
 
 
@@ -703,6 +882,22 @@ def _curl_bytes(u, referer, timeout):
     return r.stdout
 
 
+def _curl_probe(u, referer, timeout):
+    """允许 4xx 的裸抓取，用于读取 PoW 挑战页/错误页响应体。"""
+    if not CURL:
+        return b""
+    cmd = [CURL, "-sSL", "--max-time", str(int(timeout))]
+    for k, v in browser_headers(u, referer).items():
+        cmd += ["-H", f"{k}: {v}"]
+    cmd.append(u)
+    try:
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           timeout=timeout + 10, creationflags=NO_WIN)
+        return r.stdout or b""
+    except Exception:
+        return b""
+
+
 def _get_bytes(u, referer, timeout=60, retries=2):
     last = None
     for _ in range(retries + 1):
@@ -747,15 +942,53 @@ def _parse_key(manifest, m3u8_url, referer):
     return key, iv, method
 
 
+def _check_manifest(man, url=""):
+    """校验清单有效性，避免把 403 挑战页或空响应当成 m3u8 下载。"""
+    if not man or not man.strip():
+        raise RuntimeError("m3u8 返回空内容（签名可能已失效或触发限流），请重新扫描获取新链接")
+    head = man.lstrip()[:600].lower()
+    if not head.startswith("#extm3u"):
+        if any(k in head for k in ("attention required", "just a moment",
+                                   "cf-browser-verification", "challenge-platform",
+                                   "cloudflare")):
+            raise RuntimeError("CDN 返回 Cloudflare 挑战页，需浏览器通过验证后重试（或导出源码/带 Cookie 请求）")
+        if "<!doctype" in head or "<html" in head:
+            raise RuntimeError("返回的不是 m3u8 清单，而是网页（403/登录/验证页），请重新获取带签名的链接")
+        raise RuntimeError("返回的不是有效 m3u8 清单")
+
+
 def _manifest(url, referer):
-    """拉取 m3u8 文本，处理 master/nested playlist。返回 (manifest文本, 有效url)。"""
-    man = _get_bytes(url, referer).decode("utf-8", "replace")
-    nc = [ln.strip() for ln in man.splitlines() if ln.strip() and not ln.startswith("#")]
-    if nc and all(ln.lower().split("?")[0].endswith(".m3u8") for ln in nc):
-        child = urljoin(url, nc[0])
-        man = _get_bytes(child, referer).decode("utf-8", "replace")
-        url = child
-    return man, url
+    """拉取 m3u8 文本，处理 master/nested playlist，自动选择最高清晰度档位。
+    返回 (manifest文本, 有效url)。
+    """
+    for _ in range(3):
+        man = _get_bytes(url, referer).decode("utf-8", "replace")
+        _check_manifest(man, url)
+        lines = [ln.strip() for ln in man.splitlines() if ln.strip()]
+        nc = [ln for ln in lines if not ln.startswith("#")]
+        if "#EXT-X-STREAM-INF" in man:
+            levels = []
+            for i, ln in enumerate(lines):
+                if ln.startswith("#EXT-X-STREAM-INF"):
+                    rm = re.search(r"RESOLUTION=(\d+)x(\d+)", ln, re.I)
+                    bm = re.search(r"BANDWIDTH=(\d+)", ln, re.I)
+                    for nxt in lines[i + 1:]:
+                        if nxt.startswith("#EXT-X-STREAM-INF"):
+                            break
+                        if not nxt.startswith("#"):
+                            levels.append((int(rm.group(2)) if rm else 0,
+                                           int(bm.group(1)) if bm else 0,
+                                           urljoin(url, nxt)))
+                            break
+            if levels:
+                levels.sort(key=lambda x: (x[0], x[1]), reverse=True)
+                url = levels[0][2]
+                continue
+        if nc and all(ln.lower().split("?")[0].endswith(".m3u8") for ln in nc):
+            url = urljoin(url, nc[0])
+            continue
+        return man, url
+    raise RuntimeError("m3u8 主清单嵌套层级过深")
 
 
 def _decrypt(data, method, key, iv, media_seq, idx):
@@ -1291,6 +1524,12 @@ class App:
         if "<!doctype" in head or "<html" in head or "<head" in head:
             self.status.set("剪贴板是网页源码：请粘贴到「粘贴网页源码」框")
             return
+        # v1.3.0：ffdl: 载荷自动送入源码框，扫描时走专用解析管线
+        if HAS_FFDL and FFDL.FFDL_PREFIX_RE.match((text or "").strip()):
+            self.src_text.delete("1.0", "end")
+            self.src_text.insert("1.0", text.strip())
+            self.status.set("剪贴板检测到 ffdl: 载荷，已放入源码框，点「扫描」解析")
+            return
         # 取已存在的网址集合用于去重
         existing = {u.strip() for u in self.url_text.get("1.0", "end").splitlines() if u.strip()}
         found = []
@@ -1729,29 +1968,51 @@ class App:
         for n, (page, pasted_html) in enumerate(tasks, 1):
             label = "粘贴的网页源码" if pasted_html else page
             self.log(f"扫描 {n}/{len(tasks)}: {label}")
-            if pasted_html:
-                html = pasted_html
-                err = "" if html else "源码为空"
-                source_ref = page_source_url(html, "")
-                self.log(f"  源码 {len(html)} 字符，来源：{source_ref or '未识别（按相对路径处理）'}")
-            elif is_local_source(page):
-                html = load_local_html(page)
-                err = "" if html else "本地 HTML 文件读取失败"
-                source_ref = page_source_url(html, page)
-                if source_ref != page:
-                    self.log(f"  从源码还原页面地址: {source_ref}")
+            # v1.3.0：粘贴源码框/剪贴板里如果是 ffdl: 载荷，走独立解析管线
+            if pasted_html and HAS_FFDL and FFDL.FFDL_PREFIX_RE.match(pasted_html.strip()):
+                res = FFDL.parse_ffdl(pasted_html)
+                title, og, source_ref = ("ffdl 解析结果", None, "")
+                if res["ok"]:
+                    pairs = [(u, "") for u in res["videos"]]
+                    self.log(f"  ffdl 解析成功（{res['kind']}）：{len(pairs)} 条视频链接")
+                else:
+                    diag = res.get("diag") or {}
+                    hint = ("高熵密文，需密钥或来源页面 JS 才能解密"
+                            if res["kind"] == "encrypted" else "未含可识别的视频链接")
+                    self.log(f"  ffdl 未能解出视频：{hint}"
+                             + (f"（熵={diag.get('entropy')}，长度={diag.get('length')}）" if diag else ""))
+                    if diag and diag.get("report"):
+                        self.log("  " + diag["report"].replace("\n", "\n  "))
+                    continue
             else:
-                html, err = fetch_html(lp, page)
-                source_ref = page
-            if not html:
-                self.log(f"  失败: {err}")
-                continue
-            title, og = extract_page_meta(html)
-            vids = extract_videos(html, source_ref)
-            self.log(f"  发现 {len(vids)} 个视频，网页标题：{title[:36]}")
-            for vi, v in enumerate(vids, 1):
+                if pasted_html:
+                    html = pasted_html
+                    err = "" if html else "源码为空"
+                    source_ref = page_source_url(html, "")
+                    self.log(f"  源码 {len(html)} 字符，来源：{source_ref or '未识别（按相对路径处理）'}")
+                elif is_local_source(page):
+                    html = load_local_html(page)
+                    err = "" if html else "本地 HTML 文件读取失败"
+                    source_ref = page_source_url(html, page)
+                    if source_ref != page:
+                        self.log(f"  从源码还原页面地址: {source_ref}")
+                else:
+                    html, err = fetch_html(lp, page)
+                    source_ref = page
+                    if err and ("PoW" in err or "curl兜底" in err):
+                        self.log(f"  {err}")
+                if not html:
+                    self.log(f"  失败: {err}")
+                    continue
+                title, og = extract_page_meta(html)
+                vids = extract_videos(html, source_ref)
+                pairs = select_video_variants(vids, source_ref, log=self.log)
+                self.log(f"  发现 {len(pairs)} 个视频（原始 {len(vids)} 条），网页标题：{title[:36]}")
+            for vi, (v, res_label) in enumerate(pairs, 1):
                 tag = hashlib.md5(v.encode("utf-8")).hexdigest()[:12]
-                vt = title if len(vids) == 1 else f"{title} [{vi}]"
+                vt = title if len(pairs) == 1 else f"{title} [{vi}]"
+                if res_label:
+                    vt = f"{vt} · {res_label}"
                 it = {"url": v, "source": source_ref, "title": vt, "selected": True,
                       "duration": 0, "duration_str": "--:--", "thumb": None,
                       "tag": tag, "og": og, "fmt": "MP4",
