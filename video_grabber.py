@@ -51,7 +51,7 @@ SSL_CTX = ssl.create_default_context()
 SSL_CTX.check_hostname = False
 SSL_CTX.verify_mode = ssl.CERT_NONE
 
-APP_TITLE = "网页识别下载器(v1.3.1)"
+APP_TITLE = "网页识别下载器(v1.3.2 测试版)"
 # 站点 JS PoW 通关后获得的 Cookie，按 host 保存，供后续 m3u8/key 请求复用
 POW_COOKIES = {}
 THUMB_MAX = (380, 440)          # 封面缩略图最大尺寸
@@ -619,9 +619,11 @@ def parse_hls_levels(url, referer="", timeout=10):
 
 
 def select_video_variants(vids, referer="", log=None):
-    """将同源多档视频归组，默认保留最高档并输出清晰度标签。
+    """将同源多档视频归组并列出全部清晰度，供用户在下载选择页自选。
 
-    返回 [(url, label), ...]，label 为空表示未识别出清晰度。
+    返回 [(url, label, selected), ...]：
+    - label 为清晰度标签（如 '1080p'），空字符串表示未识别；
+    - 同一视频存在多个分辨率时全部列出，默认仅勾选最高档，避免误下多份。
     """
     groups = {}
     order = []
@@ -634,37 +636,49 @@ def select_video_variants(vids, referer="", log=None):
 
     result = []
     for key in order:
+        start = len(result)
         urls = groups[key]
         res_items = [(int(url_resolution(u)[:-1]), url_resolution(u), u)
                      for u in urls if url_resolution(u)]
         masters = [u for u in urls if MASTER_NAME_RE.search(urlparse(u).path)]
-        # 同组多档时尝试展开主清单，看看是否有 URL 未标出的更高档位
-        master_levels = []
-        if len(urls) > 1 and masters and not res_items:
-            master_levels = parse_hls_levels(masters[0], referer)
-        if len(urls) > 1 and log:
-            log(f"  同源多档合并：{len(urls)} 条 → 1 条（按最高清晰度）")
 
         if res_items:
             res_items.sort(key=lambda x: x[0], reverse=True)
-            best_h, best_label, best_url = res_items[0]
-            # 主清单若实测有更高档，则优先保留主清单（下载时自动选最高子流）
+            best_h = res_items[0][0]
+            lv = parse_hls_levels(masters[0], referer) if masters else []
+            top_h = max((x[0] for x in lv), default=0)
+            # 主清单若实测有更高档，则把主清单放在首位并默认勾选（下载时自动选最高子流）
+            if masters and top_h > best_h:
+                result.append((masters[0], f"最高{top_h}p", True))
+                for _, label, u in res_items:
+                    result.append((u, label, False))
+                if log:
+                    log(f"  同源多档：主清单含更高档 {top_h}p，共 {1 + len(res_items)} 档可选")
+                continue
+            for i, (_, label, u) in enumerate(res_items):
+                result.append((u, label, i == 0))
+            # 主清单未超过已知最高档时也列出，供用户切换「自动最高」
             if masters:
-                lv = parse_hls_levels(masters[0], referer)
-                if lv and max(x[0] for x in lv) > best_h:
-                    top = max(lv, key=lambda x: x[0])
-                    result.append((masters[0], f"最高{top[0]}p"))
-                    if log:
-                        log(f"  主清单含更高档 {top[0]}p，改保留主清单")
-                    continue
-            result.append((best_url, best_label))
+                result.append((masters[0], f"最高{top_h}p" if top_h > 0 else "主清单", False))
+            if (len(res_items) > 1 or masters) and log:
+                labels = " / ".join(x[1] for x in res_items) + (" / 主清单" if masters else "")
+                log(f"  同源多档：列出 {len(result) - start} 个选项（{labels}），默认勾选最高档")
         elif masters:
-            lv = master_levels or parse_hls_levels(masters[0], referer)
-            label = f"最高{max(x[0] for x in lv)}p" if lv and max(x[0] for x in lv) > 0 else ""
-            result.append((masters[0], label))
+            lv = parse_hls_levels(masters[0], referer)
+            if lv and len(lv) > 1:
+                lv.sort(key=lambda x: x[0], reverse=True)
+                for i, (h, _, u) in enumerate(lv):
+                    label = f"{h}p" if h > 0 else ""
+                    result.append((u, label, i == 0))
+                if log:
+                    labels = " / ".join(f"{x[0]}p" for x in lv if x[0] > 0)
+                    log(f"  HLS 主清单展开 {len(lv)} 个分辨率（{labels}），默认勾选最高档")
+            else:
+                label = f"最高{max(x[0] for x in lv)}p" if lv and max(x[0] for x in lv) > 0 else ""
+                result.append((masters[0], label, True))
         else:
             for u in urls:
-                result.append((u, ""))
+                result.append((u, "", True))
     return result
 
 
@@ -1500,11 +1514,12 @@ class App:
         left = ttk.Frame(paned)
         # 列：删掉"视频地址"列，末尾新增"下载状态"列。
         # 失败状态显示为红色"失败·点击重试"样式，点击该单元格即可重新解析并下载。
-        cols = ("sel", "idx", "title", "dur", "source", "status")
+        cols = ("sel", "idx", "title", "dur", "res", "source", "status")
         self.tree = ttk.Treeview(left, columns=cols, show="headings", selectmode="browse")
         for c, txt, w, anc in (("sel", "✓", 34, "center"), ("idx", "#", 38, "center"),
-                               ("title", "网页标题", 250, "w"), ("dur", "时长", 66, "center"),
-                               ("source", "来源网页", 300, "w"), ("status", "下载状态", 104, "center")):
+                               ("title", "网页标题", 230, "w"), ("dur", "时长", 66, "center"),
+                               ("res", "分辨率", 72, "center"),
+                               ("source", "来源网页", 280, "w"), ("status", "下载状态", 104, "center")):
             self.tree.heading(c, text=txt)
             self.tree.column(c, width=w, anchor=anc)
         # 状态列 tag 着色：成功绿、失败红、下载中蓝；失败项加下划线模拟按钮
@@ -1653,8 +1668,8 @@ class App:
         if not iid:
             return
         idx = int(iid) - 1
-        # 状态列（第6列 #6）点击失败项 -> 重新解析并下载
-        if col == "#6" and 0 <= idx < len(self.items) and self.items[idx].get("status") == "失败":
+        # 状态列（第7列 #7）点击失败项 -> 重新解析并下载
+        if col == "#7" and 0 <= idx < len(self.items) and self.items[idx].get("status") == "失败":
             self.retry_one(idx)
             return "break"
         if col != "#1":
@@ -1667,7 +1682,7 @@ class App:
         """鼠标移到失败项的状态单元格时变成手型，提示可点击重试。"""
         iid = self.tree.identify_row(event.y)
         col = self.tree.identify_column(event.x)
-        if iid and col == "#6":
+        if iid and col == "#7":
             idx = int(iid) - 1
             if 0 <= idx < len(self.items) and self.items[idx].get("status") == "失败":
                 self.tree.configure(cursor="hand2")
@@ -1935,7 +1950,8 @@ class App:
                 st_txt, tag = "待下载", ""
             self.tree.insert("", "end", iid=str(i), tags=(tag,) if tag else (), values=(
                 "✓" if it["selected"] else "☐", i, it.get("title", "")[:40],
-                it.get("duration_str", "--:--"), it["source"], st_txt))
+                it.get("duration_str", "--:--"), it.get("resolution", "") or "--",
+                it["source"], st_txt))
         sel = sum(1 for it in self.items if it["selected"])
         ok = sum(1 for it in self.items if it.get("status") == "成功")
         fail = sum(1 for it in self.items if it.get("status") == "失败")
@@ -1960,7 +1976,8 @@ class App:
         else:
             self.cover_lbl.configure(image="", text="（无封面 / 探测中…）")
         self.cover_title.set(it.get("title", "")[:60])
-        self.cover_meta.set(f"时长 {it.get('duration_str', '--:--')}   |   格式 {it.get('fmt', 'MP4')}")
+        res = it.get("resolution", "") or "--"
+        self.cover_meta.set(f"时长 {it.get('duration_str', '--:--')}   |   分辨率 {res}   |   格式 {it.get('fmt', 'MP4')}")
 
     def log(self, s):
         self.msg_q.put(("log", s))
@@ -2122,11 +2139,14 @@ class App:
             label = "粘贴的网页源码" if pasted_html else page
             self.log(f"扫描 {n}/{len(tasks)}: {label}")
             # v1.3.0：粘贴源码框/剪贴板里如果是 ffdl: 载荷，走独立解析管线
-            if pasted_html and HAS_FFDL and FFDL.FFDL_PREFIX_RE.match(pasted_html.strip()):
+            # 注意：网页源码开头偶尔混入截断的 ffdl: 残段，含 HTML 标签时仍按网页解析
+            _stripped = pasted_html.strip() if pasted_html else ""
+            _is_html = bool(re.search(r"<!doctype|<html[\s>]|<head[\s>]", _stripped[:3000], re.I))
+            if pasted_html and HAS_FFDL and not _is_html and FFDL.FFDL_PREFIX_RE.match(_stripped):
                 res = FFDL.parse_ffdl(pasted_html)
                 title, og, source_ref = ("ffdl 解析结果", None, "")
                 if res["ok"]:
-                    pairs = [(u, "") for u in res["videos"]]
+                    pairs = [(u, "", True) for u in res["videos"]]
                     self.log(f"  ffdl 解析成功（{res['kind']}）：{len(pairs)} 条视频链接")
                 else:
                     diag = res.get("diag") or {}
@@ -2164,12 +2184,11 @@ class App:
                 pairs = select_video_variants(vids, source_ref, log=self.log)
                 self.log(f"  发现 {len(pairs)} 个视频（原始 {len(vids)} 条），网页标题：{title[:36]}")
             self.msg_q.put(("url_result", page, bool(pairs)))
-            for vi, (v, res_label) in enumerate(pairs, 1):
+            for vi, (v, res_label, sel_default) in enumerate(pairs, 1):
                 tag = hashlib.md5(v.encode("utf-8")).hexdigest()[:12]
                 vt = title if len(pairs) == 1 else f"{title} [{vi}]"
-                if res_label:
-                    vt = f"{vt} · {res_label}"
-                it = {"url": v, "source": source_ref, "title": vt, "selected": True,
+                it = {"url": v, "source": source_ref, "title": vt, "selected": sel_default,
+                      "resolution": res_label,
                       "duration": 0, "duration_str": "--:--", "thumb": None,
                       "tag": tag, "og": og, "fmt": "MP4",
                       "status": "", "no": len(self.items) + 1}
@@ -2177,7 +2196,8 @@ class App:
                 idx = len(self.items) - 1
                 self.msg_q.put(("refresh",))
                 # 探测封面与时长
-                self.log(f"  探测封面 {added+1}: {vt[:30]}")
+                self.log(f"  探测封面 {added+1}: {vt[:30]}"
+                         + (f"（{res_label}）" if res_label else ""))
                 dur, thumb = probe_video(v, source_ref, og, tag)
                 is_m3u8 = v.lower().split("?")[0].endswith(".m3u8")
                 fmt_label = "HLS→MP4" if is_m3u8 else ("MP4" if v.lower().split("?")[0].endswith(".mp4") else "转MP4")
@@ -2244,7 +2264,8 @@ class App:
         self.msg_q.put(("refresh",))
         self.msg_q.put(("log", f"[{label}] 开始下载: {title[:42]}"))
 
-        name = safe_filename_from_title(title, url, seq)
+        res = it.get("resolution", "")
+        name = safe_filename_from_title(f"{title} {res}".strip(), url, seq)
         final = os.path.join(outdir, name)
         if os.path.exists(final):
             if overwrite:
