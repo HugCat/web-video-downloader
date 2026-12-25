@@ -51,7 +51,7 @@ SSL_CTX = ssl.create_default_context()
 SSL_CTX.check_hostname = False
 SSL_CTX.verify_mode = ssl.CERT_NONE
 
-APP_TITLE = "网页识别下载器(v1.3.0)"
+APP_TITLE = "网页识别下载器(v1.3.1)"
 # 站点 JS PoW 通关后获得的 Cookie，按 host 保存，供后续 m3u8/key 请求复用
 POW_COOKIES = {}
 THUMB_MAX = (380, 440)          # 封面缩略图最大尺寸
@@ -1396,6 +1396,8 @@ class App:
         self._cur_thumb = None    # 防止 PhotoImage 被 GC
         self.clip_watch = True    # 剪贴板自动识别开关（默认开启）
         self._last_clip = ""      # 上一次读到的剪贴板内容
+        self.url_results = {}     # 网址 -> 最近一次扫描是否识别到视频（False 即标红）
+        self.scanning = False     # 扫描/重新识别进行中，避免重复点击
         self._build_ui()
         # 剪贴板默认开启：先记录当前内容，避免把开机前复制的旧网址误加进来
         self._last_clip = self._clipboard_text()
@@ -1456,11 +1458,19 @@ class App:
         f1 = ttk.LabelFrame(self.root, text="① 输入网址（每行一个）", padding=8)
         f1.pack(side="top", fill="x", padx=8, pady=4)
         self.url_text = tk.Text(f1, height=5, wrap="none")
+        self.url_text.tag_configure("fail", foreground="#d00")  # 未识别到视频的网址标红
         self.url_text.pack(fill="x")
+        self.url_text.bind("<KeyRelease>", lambda e: self._update_rescan_state())
         btn1 = ttk.Frame(f1)
         btn1.pack(fill="x", pady=4)
-        ttk.Button(btn1, text="扫描识别（网址+源码）", command=self.start_scan).pack(side="left")
-        ttk.Button(btn1, text="清空网址", command=lambda: self.url_text.delete("1.0", "end")).pack(side="left", padx=6)
+        self.scan_btn = ttk.Button(btn1, text="扫描识别（网址+源码）", command=self.start_scan)
+        self.scan_btn.pack(side="left")
+        self.rescan_btn = ttk.Button(btn1, text="重新识别失败网址",
+                                     command=self.rescan_failed, state="disabled")
+        self.rescan_btn.pack(side="left", padx=6)
+        self.fail_var = tk.StringVar(value="")
+        ttk.Label(btn1, textvariable=self.fail_var, foreground="#d00").pack(side="left", padx=(2, 6))
+        ttk.Button(btn1, text="清空网址", command=self.clear_urls).pack(side="left", padx=6)
         ttk.Label(btn1, text="扫描识别封面与时长，下载统一 MP4",
                   foreground="#555").pack(side="left", padx=10)
 
@@ -1608,6 +1618,7 @@ class App:
         prefix = "\n" if cur and not cur.endswith("\n") else ""
         self.url_text.insert("end", prefix + "\n".join(found))
         self.url_text.see("end")
+        self._update_rescan_state()
         self.status.set(f"剪贴板：已自动粘贴 {len(found)} 个网址（重复已跳过）")
 
     def pick_lp(self):
@@ -1998,12 +2009,78 @@ class App:
                 elif kind == "retry_done":
                     # 单项重试完成：只更新状态栏，不弹完成框（避免打断）
                     self.status.set(m[1])
+                elif kind == "url_result":
+                    self._mark_url_result(m[1], m[2])
+                elif kind == "scan_done":
+                    self.scanning = False
+                    self.scan_btn.configure(state="normal")
+                    self._update_rescan_state()
         except queue.Empty:
             pass
         self.root.after(100, self._drain_queue)
 
     # ---------- scan ----------
+    def _failed_urls(self):
+        """从网址框读取当前标记失败或已知识别失败的网址（去重保序）。"""
+        lines = self.url_text.get("1.0", "end").splitlines()
+        out, seen = [], set()
+        for i, line in enumerate(lines, 1):
+            u = line.strip()
+            if not u or u in seen:
+                continue
+            marked = "fail" in self.url_text.tag_names(f"{i}.0")
+            known_fail = self.url_results.get(u) is False
+            if marked or known_fail:
+                seen.add(u)
+                out.append(u)
+        return out
+
+    def _update_rescan_state(self):
+        failed = self._failed_urls()
+        self.rescan_btn.configure(state="normal" if failed and not self.scanning else "disabled")
+        self.fail_var.set(f"识别失败 {len(failed)} 个（已标红）" if failed else "")
+
+    def _mark_url_result(self, page, ok):
+        """按识别结果更新网址框对应行的红色标记。"""
+        if not page:
+            return
+        self.url_results[page] = bool(ok)
+        for i, line in enumerate(self.url_text.get("1.0", "end").splitlines(), 1):
+            if line.strip() == page:
+                s, e = f"{i}.0", f"{i}.end"
+                if ok:
+                    self.url_text.tag_remove("fail", s, e)
+                else:
+                    self.url_text.tag_add("fail", s, e)
+        self._update_rescan_state()
+
+    def _clear_url_marks(self):
+        self.url_text.tag_remove("fail", "1.0", "end")
+        self.url_results.clear()
+        self._update_rescan_state()
+
+    def clear_urls(self):
+        self.url_text.delete("1.0", "end")
+        self._clear_url_marks()
+
+    def _start_scan_thread(self, tasks, lp, append=False):
+        self.scanning = True
+        self.scan_btn.configure(state="disabled")
+        self.rescan_btn.configure(state="disabled")
+        self.scan_stop.clear()
+
+        def _run():
+            try:
+                self._scan_worker(tasks, lp, append)
+            finally:
+                self.msg_q.put(("scan_done",))
+
+        threading.Thread(target=_run, daemon=True).start()
+
     def start_scan(self):
+        if self.scanning:
+            messagebox.showinfo("提示", "正在扫描中，请稍候")
+            return
         urls = [u.strip() for u in self.url_text.get("1.0", "end").splitlines() if u.strip()]
         pasted = self.src_text.get("1.0", "end").strip()
         if not urls and not pasted:
@@ -2020,10 +2097,26 @@ class App:
             return
         self.items = []
         self._refresh_tree()
-        self.scan_stop.clear()
-        threading.Thread(target=self._scan_worker, args=(tasks, lp), daemon=True).start()
+        self._clear_url_marks()
+        self._start_scan_thread(tasks, lp, append=False)
 
-    def _scan_worker(self, tasks, lp):
+    def rescan_failed(self):
+        """只重新识别标红的失败网址，识别到的视频追加到现有列表。"""
+        if self.scanning:
+            return
+        failed = self._failed_urls()
+        if not failed:
+            messagebox.showinfo("提示", "没有识别失败的网址")
+            return
+        lp = self.lp_var.get().strip()
+        need_browser = any(not is_local_source(p) for p in failed)
+        if need_browser and (not lp or not os.path.isfile(lp)):
+            messagebox.showerror("错误", "未找到 lightpanda.exe，请手动指定路径")
+            return
+        self.log(f"重新识别 {len(failed)} 个失败网址…")
+        self._start_scan_thread([(u, "") for u in failed], lp, append=True)
+
+    def _scan_worker(self, tasks, lp, append=False):
         added = 0
         for n, (page, pasted_html) in enumerate(tasks, 1):
             label = "粘贴的网页源码" if pasted_html else page
@@ -2043,6 +2136,7 @@ class App:
                              + (f"（熵={diag.get('entropy')}，长度={diag.get('length')}）" if diag else ""))
                     if diag and diag.get("report"):
                         self.log("  " + diag["report"].replace("\n", "\n  "))
+                    self.msg_q.put(("url_result", page, False))
                     continue
             else:
                 if pasted_html:
@@ -2063,11 +2157,13 @@ class App:
                         self.log(f"  {err}")
                 if not html:
                     self.log(f"  失败: {err}")
+                    self.msg_q.put(("url_result", page, False))
                     continue
                 title, og = extract_page_meta(html)
                 vids = extract_videos(html, source_ref)
                 pairs = select_video_variants(vids, source_ref, log=self.log)
                 self.log(f"  发现 {len(pairs)} 个视频（原始 {len(vids)} 条），网页标题：{title[:36]}")
+            self.msg_q.put(("url_result", page, bool(pairs)))
             for vi, (v, res_label) in enumerate(pairs, 1):
                 tag = hashlib.md5(v.encode("utf-8")).hexdigest()[:12]
                 vt = title if len(pairs) == 1 else f"{title} [{vi}]"
@@ -2087,7 +2183,10 @@ class App:
                 fmt_label = "HLS→MP4" if is_m3u8 else ("MP4" if v.lower().split("?")[0].endswith(".mp4") else "转MP4")
                 self.msg_q.put(("meta", idx, dur, thumb, fmt_label))
                 added += 1
-        self.log(f"扫描完成，共 {len(self.items)} 个视频（封面/时长已就绪）")
+        if append:
+            self.log(f"重新识别完成，新增 {added} 个视频，列表共 {len(self.items)} 个")
+        else:
+            self.log(f"扫描完成，共 {len(self.items)} 个视频（封面/时长已就绪）")
 
     # ---------- download ----------
     def start_download(self):
