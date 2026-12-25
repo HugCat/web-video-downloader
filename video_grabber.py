@@ -683,8 +683,33 @@ def extract_page_meta(html_text):
     return title, og
 
 
+def _win_system_proxy():
+    """读取 Windows 系统代理（HKCU Internet Settings），覆盖桌面双击运行场景。"""
+    try:
+        import winreg
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+        ) as k:
+            enabled, _ = winreg.QueryValueEx(k, "ProxyEnable")
+            if not enabled:
+                return ""
+            srv, _ = winreg.QueryValueEx(k, "ProxyServer")
+            srv = (srv or "").strip()
+            if not srv:
+                return ""
+            if "=" in srv:
+                parts = dict(p.split("=", 1) for p in srv.split(";") if "=" in p)
+                srv = parts.get("https") or parts.get("http") or ""
+            if srv and "://" not in srv:
+                srv = "http://" + srv
+            return srv
+    except Exception:
+        return ""
+
+
 def detect_proxy():
-    """探测可用代理：显式 VG_HTTP_PROXY > 环境变量(HTTPS/HTTP_PROXY)。
+    """探测可用代理：显式 VG_HTTP_PROXY > 环境变量(HTTPS/HTTP_PROXY) > Windows 系统代理。
     Lightpanda 是独立进程，不读系统代理，必须显式 --http-proxy 传入。"""
     p = os.environ.get("VG_HTTP_PROXY", "").strip()
     if p:
@@ -693,7 +718,7 @@ def detect_proxy():
         v = os.environ.get(k, "").strip()
         if v and not v.startswith("no_proxy"):
             return v
-    return ""
+    return _win_system_proxy()
 
 
 def _pow_challenge_info(html):
@@ -727,6 +752,47 @@ def _pow_solve(html, max_seconds=15, limit=50000000):
 
 
 def fetch_html(lp_path, url, timeout=90):
+    """抓取页面 HTML。
+
+    v1.3.0 实测修正：部分站点（eh3wn.oixrsybq.cc）的 JS PoW 挑战叠加
+    Vue SSR 畸形 script，会让 Lightpanda 长时间挂起（最长 90s）或崩溃。
+    因此改为「curl 快速探测 + PoW 即时通关优先，Lightpanda 仅作 JS 渲染兜底」。
+    """
+    if not re.match(r"^https?://", url, re.I):
+        return "", "仅支持 http(s) 页面地址"
+    probe_timeout = min(15, timeout)
+
+    # 1) curl 快速探测：不执行 JS，但对 PoW 挑战可本地秒解、绝不卡死
+    if CURL:
+        try:
+            text = _curl_probe(url, "", probe_timeout).decode("utf-8", "replace")
+            if text.strip():
+                if _pow_challenge_info(text):
+                    solved = _pow_solve(text)
+                    host = (urlparse(url).netloc or "").lower().split(":")[0]
+                    if solved:
+                        name, val = solved
+                        POW_COOKIES[host] = f"{name}={val}"
+                        try:
+                            ok = _curl_bytes(url, "", probe_timeout).decode("utf-8", "replace")
+                            if ok.strip() and not _pow_challenge_info(ok):
+                                return ok, f"PoW自动通关({name}={val})"
+                        except Exception as e:
+                            POW_COOKIES.pop(host, None)
+                            return "", f"PoW求解成功但重取失败({name}={val}): {e}"
+                    return text, "站点要求JS PoW验证，自动求解失败"
+                # curl 已拿到能解出视频的完整页面时直接返回，跳过易卡死的 Lightpanda
+                if len(text.strip()) > 500 and "<html" in text.lower():
+                    try:
+                        if extract_videos(text, url):
+                            return text, "curl快速抓取"
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    # 2) Lightpanda JS 渲染兜底（超时收紧，避免长时间无响应）
+    lp_timeout = min(30, timeout)
     cmd = [lp_path, "fetch", url, "--dump", "html",
            "--insecure-disable-tls-host-verification"]
     proxy = detect_proxy()
@@ -736,48 +802,42 @@ def fetch_html(lp_path, url, timeout=90):
     try:
         proc = subprocess.run(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            timeout=timeout, creationflags=NO_WIN,
+            timeout=lp_timeout, creationflags=NO_WIN,
         )
         html = proc.stdout.decode("utf-8", "replace")
-        err = proc.stderr.decode("utf-8", "replace")
+        raw_err = proc.stderr.decode("utf-8", "replace")
+        # Lightpanda 常输出大量 Vue warn，避免刷屏状态栏，只保留简短摘要
+        if not html.strip() and raw_err.strip():
+            err = f"Lightpanda 无输出（{len(raw_err)} 字符日志）"
+        elif raw_err.strip() and "warn" not in raw_err.lower():
+            err = raw_err[:200]
     except subprocess.TimeoutExpired:
-        err = "TIMEOUT"
+        err = f"Lightpanda 超时({lp_timeout}s)"
     except Exception as e:
         err = str(e)
-    # Lightpanda 处理某些页面（Vue SSR + 畸形 script）会段错误崩溃，
-    # stdout 为空导致识别 0 个视频。此时用系统 curl 兜底抓 HTML。
-    if not html.strip() and re.match(r"^https?://", url, re.I):
+
+    # 3) curl 兜底（browser_headers 自动携带已保存的 PoW Cookie）
+    if not html.strip() and CURL:
         try:
-            if CURL:
-                html = _curl_bytes(url, "", timeout).decode("utf-8", "replace")
-                if html.strip():
-                    err = (err + " | curl兜底成功").strip(" |")
+            html = _curl_bytes(url, "", min(20, timeout)).decode("utf-8", "replace")
+            if html.strip():
+                err = (err + " | curl兜底成功").strip(" |")
         except Exception as e:
             err = (err + f" | curl兜底失败: {e}").strip(" |")
-    # v1.3.0：站点返回 JS PoW 挑战页（HTTP 403 Loading）时，本地求解并带 Cookie 重取
-    # Lightpanda 崩溃或 curl -f 在 403 处失败时，html 为空，需裸读一次响应体再判断
-    if re.match(r"^https?://", url, re.I) and CURL and not _pow_challenge_info(html):
-        if not html.strip() or "403" in err:
-            probe = _curl_probe(url, "", timeout).decode("utf-8", "replace")
-            if probe.strip():
-                html = probe
-    if _pow_challenge_info(html) and re.match(r"^https?://", url, re.I):
+
+    # 4) 兜底若拿到 PoW 挑战页，补做求解
+    if _pow_challenge_info(html):
         solved = _pow_solve(html)
         host = (urlparse(url).netloc or "").lower().split(":")[0]
         if solved:
             name, val = solved
             POW_COOKIES[host] = f"{name}={val}"
             try:
-                if CURL:
-                    html = _curl_bytes(url, "", timeout).decode("utf-8", "replace")
-                else:
-                    req = urllib.request.Request(url, headers=browser_headers(url))
-                    with urllib.request.urlopen(req, timeout=timeout, context=SSL_CTX) as r:
-                        html = r.read().decode("utf-8", "replace")
+                html = _curl_bytes(url, "", min(20, timeout)).decode("utf-8", "replace")
                 err = (err + f" | PoW自动通关({name}={val})").strip(" |")
             except Exception as e:
                 POW_COOKIES.pop(host, None)
-                err = (err + f" | PoW求解成功但重取失败: {e}").strip(" |")
+                err = (err + f" | PoW重取失败: {e}").strip(" |")
         else:
             err = (err + " | 站点要求JS PoW验证，自动求解失败").strip(" |")
     return html, err
@@ -1999,7 +2059,7 @@ class App:
                 else:
                     html, err = fetch_html(lp, page)
                     source_ref = page
-                    if err and ("PoW" in err or "curl兜底" in err):
+                    if err and any(k in err for k in ("PoW", "失败", "超时", "兜底")):
                         self.log(f"  {err}")
                 if not html:
                     self.log(f"  失败: {err}")

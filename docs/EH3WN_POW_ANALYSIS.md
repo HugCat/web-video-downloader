@@ -130,3 +130,25 @@ def solve_pow(challenge_html):
 
 - 本分支仅提交分析文档，不改动 `video_grabber.py`，不影响 `main` 上的 v1.2.1 发布版。
 - 与 `analysis/missav-resolution`（TLS 阻断 + 分辨率分档）、`feature/ffdl-parser-1.3.0`（ffdl 载荷解析）相互独立，后续可一并纳入 1.3.0。
+
+## 9. 复盘：为什么首版 1.3.0 测试版仍"无法识别"
+
+对打包后的真实 EXE 做 GUI 自动化复现（填入网址 → 点击扫描 → 定时截屏 + 查询子进程命令行）得到关键证据：
+
+| 观测 | 结果 |
+|---|---|
+| 扫描后 3s / 8s / 15s | `lightpanda.exe fetch ... --http-proxy http://127.0.0.1:3641` 仍在运行，未退出 |
+| 扫描后 44s | 列表仍为「共 0 个视频」 |
+| Lightpanda 超时上限 | `fetch_html()` 给 90 秒，且该站会输出数千字符 Vue warn 刷屏状态栏 |
+| 同一 URL 用 curl 直接取 | 1.2s 返回 403 挑战页；本地求解 0.002s；带 Cookie 重取 ~1s 返回 138KB 真实 HTML |
+| 同机 Windows 系统代理 | `ProxyEnable=0`，`ProxyServer=127.0.0.1:7890`（未启用）；`detect_proxy()` 只读环境变量，桌面双击时可能完全没有代理 |
+
+**根因**：不是 PoW 求解算法失效，而是 `fetch_html()` 把 Lightpanda 放在最前面且给 90 秒超时。该站的 PoW 挑战 JS + Vue SSR 畸形 script 会让 Lightpanda 长时间挂起或崩溃，用户感知为"扫描无结果 / 识别 0 个视频"；即使最终超时后走到 curl，状态栏也已被 Vue warn 淹没，看不到 PoW 通关提示。
+
+**修复（已打包进 1.3.0 测试版）**：
+
+1. 抓取顺序改为 **curl 快速探测（15s）→ PoW 即时求解 → Lightpanda 仅作 JS 渲染兜底（30s）**；curl 已拿到含视频链接的完整页面时直接返回，完全不启动 Lightpanda。
+2. `detect_proxy()` 增加读取 Windows 系统代理注册表（`ProxyEnable` + `ProxyServer`），覆盖桌面双击运行场景。
+3. 屏蔽 Lightpanda 的 Vue warn 刷屏，状态栏只保留简短摘要与 PoW 通关/失败提示。
+
+**验证**：确定性本地 PoW 服务器测试 0.167s 通关且不启动 Lightpanda；无代理环境变量下 `fetch_html()` 2.51s 返回 138,135 字节、2 条 m3u8；新打包 EXE 的真实 GUI 扫描 11s 内列出 2 个视频（第 1 条封面时长 10:30 已探测）。
