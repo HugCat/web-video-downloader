@@ -1,4 +1,4 @@
-# 网页识别下载器 (v1.3.0 测试版)
+# 网页识别下载器 (v1.3.0)
 
 一个基于 **Lightpanda 无头浏览器** 的 Windows 桌面工具：批量输入网址 → 自动识别网页中的视频 → 列表勾选预览 → 并发下载并统一保存为 MP4。
 
@@ -40,7 +40,7 @@
 
 ### 方式一：便携版（推荐，无需 Python）
 
-1. 下载并解压 `网页视频识别下载器_完整版.zip` 到任意目录。
+1. 下载并解压 `web-video-downloader-portable.zip`（或下载单文件版 `web-video-downloader.exe` 并按下方说明放置依赖）。
 2. 双击 `网页视频识别下载器.exe` 启动。
 3. 程序会自动在同目录查找 `lightpanda-portable-windows-x64\lightpanda.exe` 与 `ffmpeg.exe`，无需手动配置。
 
@@ -82,7 +82,10 @@ python video_grabber.py
 网页视频识别下载器/
 ├── 网页视频识别下载器.exe          # 主程序（GUI）
 ├── ffmpeg.exe                      # 视频封装/截帧/转码
-├── video_grabber.py                # 源码
+├── video_grabber.py                # 主程序源码
+├── ffdl_parser.py                  # ffdl: 载荷解析模块
+├── README.md                       # 使用说明
+├── CHANGELOG.md                    # 更新日志
 ├── 启动CDP服务.bat                 # 可选：启动 Lightpanda CDP 服务
 └── lightpanda-portable-windows-x64/
     ├── lightpanda.exe              # 社区 Windows x64 移植版浏览器
@@ -98,7 +101,7 @@ python video_grabber.py
 
 ## 更新日志
 
-### v1.3.0（测试版）
+### v1.3.0
 
 - **JS PoW 反爬自动通关**：识别 SHA-256 工作量证明挑战页，本地求解通关值并把 Cookie 复用于同域页面与后续清单请求（实测 `eh3wn.oixrsybq.cc` 自动通关并返回 2 条 m3u8）。
 - **抓取提速与代理修复**：curl 快速探测 + PoW 即时通关优先，Lightpanda 仅作 JS 渲染兜底（30s 超时），解决该站让 Lightpanda 卡满 90s 导致"识别 0 个视频"的问题；`detect_proxy()` 新增读取 Windows 系统代理设置。

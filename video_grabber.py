@@ -51,7 +51,7 @@ SSL_CTX = ssl.create_default_context()
 SSL_CTX.check_hostname = False
 SSL_CTX.verify_mode = ssl.CERT_NONE
 
-APP_TITLE = "网页识别下载器(v1.3.0 测试版)"
+APP_TITLE = "网页识别下载器(v1.3.0)"
 # 站点 JS PoW 通关后获得的 Cookie，按 host 保存，供后续 m3u8/key 请求复用
 POW_COOKIES = {}
 THUMB_MAX = (380, 440)          # 封面缩略图最大尺寸
