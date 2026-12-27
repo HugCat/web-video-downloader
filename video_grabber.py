@@ -51,7 +51,7 @@ SSL_CTX = ssl.create_default_context()
 SSL_CTX.check_hostname = False
 SSL_CTX.verify_mode = ssl.CERT_NONE
 
-APP_TITLE = "网页识别下载器(v1.3.2 测试版)"
+APP_TITLE = "网页识别下载器(v1.3.3 测试版)"
 # 站点 JS PoW 通关后获得的 Cookie，按 host 保存，供后续 m3u8/key 请求复用
 POW_COOKIES = {}
 THUMB_MAX = (380, 440)          # 封面缩略图最大尺寸
@@ -195,19 +195,58 @@ def load_download_dir():
     return ""
 
 
+def _load_settings():
+    try:
+        p = settings_path()
+        if os.path.isfile(p):
+            with open(p, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {}
+
+
+def _save_settings(patch):
+    """增量保存 settings.json（保留其他字段）；写失败不影响主流程。"""
+    try:
+        data = _load_settings()
+        data.update(patch)
+        tmp = settings_path() + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, settings_path())
+    except Exception:
+        pass
+
+
 def save_download_dir(path):
     """保存下载目录；写失败不影响主流程。"""
     try:
         raw = str(path).strip()
         if not raw:
             return
-        norm = os.path.normpath(raw)
-        tmp = settings_path() + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"outdir": norm}, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, settings_path())
+        _save_settings({"outdir": os.path.normpath(raw)})
     except Exception:
         pass
+
+
+def load_proxy_setting():
+    """读取用户显式设置的代理地址；未设置或无效时返回空字符串。"""
+    val = _load_settings().get("proxy")
+    if isinstance(val, str) and val.strip():
+        val = val.strip()
+        if "://" not in val:
+            val = "http://" + val
+        if re.match(r"^https?://[^/\s:]+(:\d+)?/?$", val, re.I):
+            return val
+    return ""
+
+
+def save_proxy_setting(url):
+    """保存/清除自定义代理地址。"""
+    _save_settings({"proxy": str(url or "").strip()})
 
 
 # ---------------- 通用 JS Packer/eval 静态解码 ----------------
@@ -722,9 +761,12 @@ def _win_system_proxy():
         return ""
 
 
-def detect_proxy():
-    """探测可用代理：显式 VG_HTTP_PROXY > 环境变量(HTTPS/HTTP_PROXY) > Windows 系统代理。
+def detect_proxy(explicit=None):
+    """探测可用代理：显式参数 > VG_HTTP_PROXY > 环境变量 > Windows 系统代理。
     Lightpanda 是独立进程，不读系统代理，必须显式 --http-proxy 传入。"""
+    p = (explicit or "").strip()
+    if p:
+        return p if "://" in p else "http://" + p
     p = os.environ.get("VG_HTTP_PROXY", "").strip()
     if p:
         return p
@@ -733,6 +775,25 @@ def detect_proxy():
         if v and not v.startswith("no_proxy"):
             return v
     return _win_system_proxy()
+
+
+# TLS 握手/域名级阻断特征：CONNECT 200 后对端直接 RST/EOF，常见于 SNI/Host 过滤
+_TLS_BLOCK_RE = re.compile(
+    r"(curl:\s*\(35\)|schannel:\s*failed to receive handshake|"
+    r"Connection was reset|UNEXPECTED_EOF_WHILE_READING|"
+    r"SSL connect error|ssl handshake failed|Empty reply from server|"
+    r"curl:\s*\(52\)|curl:\s*\(56\)|SslConnectError)", re.I)
+
+
+def is_tls_blocked(err_text):
+    """判断错误信息是否为 TLS 握手/域名级阻断（非页面解析失败）。"""
+    return bool(err_text and _TLS_BLOCK_RE.search(str(err_text)))
+
+
+TLS_BLOCK_HINT = (
+    "网络出口阻断：TLS 握手被对端断开（SNI/Host 级，代理与直连均失败）。"
+    "请在界面「代理」框换用可访问的出口，或在浏览器打开后「另存为 HTML」粘贴到②源码框"
+)
 
 
 def _pow_challenge_info(html):
@@ -779,7 +840,17 @@ def fetch_html(lp_path, url, timeout=90):
     # 1) curl 快速探测：不执行 JS，但对 PoW 挑战可本地秒解、绝不卡死
     if CURL:
         try:
-            text = _curl_probe(url, "", probe_timeout).decode("utf-8", "replace")
+            body, cerr, _ = _curl_probe_ex(url, "", probe_timeout)
+            text = body.decode("utf-8", "replace")
+            # v1.3.3：CONNECT 200 后 TLS 握手被 RST/EOF（SNI/Host 级域名阻断）时，
+            # 再直连对照一次；两者均阻断则立即给出明确诊断，不浪费 30s 跑 Lightpanda。
+            if is_tls_blocked(cerr) and not text.strip():
+                dbody, derr, _ = _curl_probe_ex(url, "", min(8, probe_timeout), noproxy=True)
+                dtext = dbody.decode("utf-8", "replace")
+                if dtext.strip() and not is_tls_blocked(derr):
+                    text = dtext
+                else:
+                    return "", TLS_BLOCK_HINT
             if text.strip():
                 if _pow_challenge_info(text):
                     solved = _pow_solve(text)
@@ -956,20 +1027,28 @@ def _curl_bytes(u, referer, timeout):
     return r.stdout
 
 
-def _curl_probe(u, referer, timeout):
-    """允许 4xx 的裸抓取，用于读取 PoW 挑战页/错误页响应体。"""
+def _curl_probe_ex(u, referer, timeout, noproxy=False):
+    """允许 4xx 的裸抓取，返回 (stdout, stderr, returncode)。"""
     if not CURL:
-        return b""
+        return b"", "curl 不可用", -1
     cmd = [CURL, "-sSL", "--max-time", str(int(timeout))]
+    if noproxy:
+        cmd += ["--noproxy", "*"]
     for k, v in browser_headers(u, referer).items():
         cmd += ["-H", f"{k}: {v}"]
     cmd.append(u)
     try:
         r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                            timeout=timeout + 10, creationflags=NO_WIN)
-        return r.stdout or b""
-    except Exception:
-        return b""
+        return r.stdout or b"", r.stderr.decode("utf-8", "replace"), r.returncode
+    except Exception as e:
+        return b"", str(e), -1
+
+
+def _curl_probe(u, referer, timeout):
+    """允许 4xx 的裸抓取，用于读取 PoW 挑战页/错误页响应体。"""
+    body, _, _ = _curl_probe_ex(u, referer, timeout)
+    return body
 
 
 def _get_bytes(u, referer, timeout=60, retries=2):
@@ -1411,7 +1490,12 @@ class App:
         self.clip_watch = True    # 剪贴板自动识别开关（默认开启）
         self._last_clip = ""      # 上一次读到的剪贴板内容
         self.url_results = {}     # 网址 -> 最近一次扫描是否识别到视频（False 即标红）
+        self._base_proxy = detect_proxy()  # 启动时的默认代理，用于「清除代理」恢复
         self.scanning = False     # 扫描/重新识别进行中，避免重复点击
+        saved_proxy = load_proxy_setting()
+        if saved_proxy:
+            for k in ("VG_HTTP_PROXY", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
+                os.environ[k] = saved_proxy
         self._build_ui()
         # 剪贴板默认开启：先记录当前内容，避免把开机前复制的旧网址误加进来
         self._last_clip = self._clipboard_text()
@@ -1458,7 +1542,7 @@ class App:
         self.cancel_btn = ttk.Button(row1, text="取消下载", command=self.cancel_download, state="disabled")
         self.cancel_btn.pack(side="left", padx=4)
 
-        # 第二行：总在最前 + 剪贴板监听开关
+        # 第二行：总在最前 + 剪贴板监听开关 + 自定义代理（换出口绕过域名阻断）
         row2 = ttk.Frame(top)
         row2.pack(fill="x", pady=(6, 0))
         self.topmost = False
@@ -1466,7 +1550,13 @@ class App:
         self.top_btn.pack(side="left")
         self.clip_btn = ttk.Button(row2, text="剪贴板监听：开", command=self.toggle_clipboard)
         self.clip_btn.pack(side="left", padx=6)
-        ttk.Label(row2, text="浏览器与 ffmpeg 自动查找；复制的网址会自动粘贴到下方网址框；双击已下载项可用系统播放器打开",
+        ttk.Label(row2, text="代理:", padding=(12, 0, 2, 0)).pack(side="left")
+        self.proxy_var = tk.StringVar(value=load_proxy_setting() or self._base_proxy)
+        proxy_entry = ttk.Entry(row2, textvariable=self.proxy_var, width=26)
+        proxy_entry.pack(side="left", padx=2)
+        proxy_entry.bind("<Return>", lambda e: self.apply_proxy())
+        ttk.Button(row2, text="应用代理", command=self.apply_proxy).pack(side="left", padx=2)
+        ttk.Label(row2, text="留空=自动；域名被阻断时可换可用出口",
                   foreground="#555").pack(side="left", padx=10)
 
         f1 = ttk.LabelFrame(self.root, text="① 输入网址（每行一个）", padding=8)
@@ -1570,6 +1660,24 @@ class App:
         self.topmost = not self.topmost
         self.root.attributes("-topmost", self.topmost)
         self.top_btn.configure(text="总在最前：开" if self.topmost else "总在最前：关")
+
+    def apply_proxy(self):
+        """应用自定义代理：同时影响 curl 子进程与 Lightpanda，并持久化到 settings.json。"""
+        val = self.proxy_var.get().strip()
+        if val and "://" not in val:
+            val = "http://" + val
+        if val and not re.match(r"^https?://[^/\s:]+(:\d+)?/?$", val, re.I):
+            messagebox.showwarning("代理格式错误",
+                                   "请输入如 http://127.0.0.1:7890 的代理地址，或留空使用自动探测")
+            return
+        effective = val or self._base_proxy
+        for k in ("VG_HTTP_PROXY", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
+            if effective:
+                os.environ[k] = effective
+            else:
+                os.environ.pop(k, None)
+        save_proxy_setting(val)
+        self.status.set(f"代理已应用：{effective}" if effective else "代理已清除（自动探测）")
 
     # ---------- 剪贴板自动识别 ----------
     def toggle_clipboard(self):
@@ -2027,7 +2135,7 @@ class App:
                     # 单项重试完成：只更新状态栏，不弹完成框（避免打断）
                     self.status.set(m[1])
                 elif kind == "url_result":
-                    self._mark_url_result(m[1], m[2])
+                    self._mark_url_result(m[1], m[2], m[3] if len(m) > 3 else "")
                 elif kind == "scan_done":
                     self.scanning = False
                     self.scan_btn.configure(state="normal")
@@ -2057,8 +2165,8 @@ class App:
         self.rescan_btn.configure(state="normal" if failed and not self.scanning else "disabled")
         self.fail_var.set(f"识别失败 {len(failed)} 个（已标红）" if failed else "")
 
-    def _mark_url_result(self, page, ok):
-        """按识别结果更新网址框对应行的红色标记。"""
+    def _mark_url_result(self, page, ok, hint=""):
+        """按识别结果更新网址框对应行的红色标记；失败原因同时回显到状态栏。"""
         if not page:
             return
         self.url_results[page] = bool(ok)
@@ -2070,6 +2178,8 @@ class App:
                 else:
                     self.url_text.tag_add("fail", s, e)
         self._update_rescan_state()
+        if not ok and hint:
+            self.status.set(f"识别失败（{page[:48]}）：{hint[:140]}")
 
     def _clear_url_marks(self):
         self.url_text.tag_remove("fail", "1.0", "end")
@@ -2173,11 +2283,11 @@ class App:
                 else:
                     html, err = fetch_html(lp, page)
                     source_ref = page
-                    if err and any(k in err for k in ("PoW", "失败", "超时", "兜底")):
+                    if err and any(k in err for k in ("PoW", "失败", "超时", "兜底", "阻断")):
                         self.log(f"  {err}")
                 if not html:
                     self.log(f"  失败: {err}")
-                    self.msg_q.put(("url_result", page, False))
+                    self.msg_q.put(("url_result", page, False, err))
                     continue
                 title, og = extract_page_meta(html)
                 vids = extract_videos(html, source_ref)

@@ -2,6 +2,26 @@
 
 网页识别下载器（Windows GUI）各版本变更记录。仅用于下载你有权访问的公开内容。
 
+## [v1.3.3] - 2026-12-27（测试版）
+
+### 新增
+
+| 功能 | 说明 |
+|---|---|
+| 自定义代理入口 | 顶部新增「代理」输入框与「应用代理」按钮，可随时切换可用出口；留空恢复自动探测，设置保存在 `settings.json` 的 `proxy` 字段（与下载目录共存），同时影响 curl 子进程与 Lightpanda |
+| 网络阻断精准诊断 | 识别 `curl (35)` / `schannel failed to receive handshake` / `Connection was reset` / `Empty reply` / `SslConnectError` 等 TLS 握手阻断特征，自动做一次直连对照 |
+
+### 修复与优化
+
+| 项目 | 说明 |
+|---|---|
+| 秒级失败替代空等 | 代理与直连均被阻断时立即返回明确提示（换代理出口或浏览器另存 HTML 粘贴到②源码框），不再启动 30 秒 Lightpanda 兜底；实测 `mrds.com` 从 30s+ 无提示降至 4.7s 给出诊断 |
+| 失败原因回显 | 识别失败诊断同步输出到状态栏，配合 v1.3.1 标红与「重新识别失败网址」按钮 |
+
+### 根因说明（`mrds.com/archives/208723/`）
+
+同一 IP `103.49.212.246` 经同一代理：SNI=`example.com` TLS 1.3 握手正常，SNI=`mrds.com` 立即被 RST/EOF；HTTP 80 端口 Host=`mrds.com` 同样空响应，而 Host=`example.com` 正常返回。属 SNI/Host 级域名阻断，非下载器解析缺陷；换可用出口或粘贴浏览器导出的 HTML 即可正常识别。
+
 ## [v1.3.2] - 2026-12-26（测试版）
 
 ### 新增
