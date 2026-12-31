@@ -51,9 +51,11 @@ SSL_CTX = ssl.create_default_context()
 SSL_CTX.check_hostname = False
 SSL_CTX.verify_mode = ssl.CERT_NONE
 
-APP_TITLE = "网页识别下载器(v1.3.0)"
+APP_TITLE = "网页识别下载器(v1.3.4)"
 # 站点 JS PoW 通关后获得的 Cookie，按 host 保存，供后续 m3u8/key 请求复用
 POW_COOKIES = {}
+# 记录最近一次页面抓取的最终 URL（站群 301 轮换域名时用于 Referer / 来源链接）
+LAST_FETCH_INFO = {}
 THUMB_MAX = (380, 440)          # 封面缩略图最大尺寸
 COVER_FIT = (400, 460)          # 界面预览框上限（显示时按此比例缩放，支持放大旧缓存）
 THUMB_DIRNAME = "thumbs"        # 缩略图缓存目录
@@ -73,8 +75,10 @@ ABS_VIDEO_RE = VIDEO_RE
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/122 Safari/537.36"
 
 
-def browser_headers(target="", referer=""):
-    """浏览器风格请求头。部分 CDN 校验 Origin/Sec-Fetch，只有 UA+Referer 会 403。"""
+def browser_headers(target="", referer="", page_mode=False):
+    """浏览器风格请求头。部分 CDN 校验 Origin/Sec-Fetch，只有 UA+Referer 会 403。
+    page_mode=True 时使用页面导航头（海角/站群 CloudFront 边缘会区分导航与资源请求）。
+    """
     origin = ""
     try:
         rp = urlparse(referer or "")
@@ -86,15 +90,19 @@ def browser_headers(target="", referer=""):
         same = False
     headers = {
         "User-Agent": UA,
-        "Accept": "*/*",
+        "Accept": ("text/html,application/xhtml+xml,application/xml;q=0.9,"
+                   "image/avif,image/webp,*/*;q=0.8") if page_mode else "*/*",
         "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-        "Sec-Fetch-Dest": "empty",
-        "Sec-Fetch-Mode": "cors",
-        "Sec-Fetch-Site": "same-origin" if same else "cross-site",
+        "Sec-Fetch-Dest": "document" if page_mode else "empty",
+        "Sec-Fetch-Mode": "navigate" if page_mode else "cors",
+        "Sec-Fetch-Site": "none" if page_mode else ("same-origin" if same else "cross-site"),
     }
+    if page_mode:
+        headers["Upgrade-Insecure-Requests"] = "1"
+        headers["Connection"] = "close"
     if referer:
         headers["Referer"] = referer
-    if origin:
+    if origin and not page_mode:
         headers["Origin"] = origin
     # 复用站点 JS PoW 通关后获得的 Cookie（按 host 精确/子域匹配）
     ck = _pow_cookie_for(target)
@@ -195,19 +203,58 @@ def load_download_dir():
     return ""
 
 
+def _load_settings():
+    try:
+        p = settings_path()
+        if os.path.isfile(p):
+            with open(p, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {}
+
+
+def _save_settings(patch):
+    """增量保存 settings.json（保留其他字段）；写失败不影响主流程。"""
+    try:
+        data = _load_settings()
+        data.update(patch)
+        tmp = settings_path() + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, settings_path())
+    except Exception:
+        pass
+
+
 def save_download_dir(path):
     """保存下载目录；写失败不影响主流程。"""
     try:
         raw = str(path).strip()
         if not raw:
             return
-        norm = os.path.normpath(raw)
-        tmp = settings_path() + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"outdir": norm}, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, settings_path())
+        _save_settings({"outdir": os.path.normpath(raw)})
     except Exception:
         pass
+
+
+def load_proxy_setting():
+    """读取用户显式设置的代理地址；未设置或无效时返回空字符串。"""
+    val = _load_settings().get("proxy")
+    if isinstance(val, str) and val.strip():
+        val = val.strip()
+        if "://" not in val:
+            val = "http://" + val
+        if re.match(r"^https?://[^/\s:]+(:\d+)?/?$", val, re.I):
+            return val
+    return ""
+
+
+def save_proxy_setting(url):
+    """保存/清除自定义代理地址。"""
+    _save_settings({"proxy": str(url or "").strip()})
 
 
 # ---------------- 通用 JS Packer/eval 静态解码 ----------------
@@ -619,9 +666,11 @@ def parse_hls_levels(url, referer="", timeout=10):
 
 
 def select_video_variants(vids, referer="", log=None):
-    """将同源多档视频归组，默认保留最高档并输出清晰度标签。
+    """将同源多档视频归组并列出全部清晰度，供用户在下载选择页自选。
 
-    返回 [(url, label), ...]，label 为空表示未识别出清晰度。
+    返回 [(url, label, selected), ...]：
+    - label 为清晰度标签（如 '1080p'），空字符串表示未识别；
+    - 同一视频存在多个分辨率时全部列出，默认仅勾选最高档，避免误下多份。
     """
     groups = {}
     order = []
@@ -634,37 +683,49 @@ def select_video_variants(vids, referer="", log=None):
 
     result = []
     for key in order:
+        start = len(result)
         urls = groups[key]
         res_items = [(int(url_resolution(u)[:-1]), url_resolution(u), u)
                      for u in urls if url_resolution(u)]
         masters = [u for u in urls if MASTER_NAME_RE.search(urlparse(u).path)]
-        # 同组多档时尝试展开主清单，看看是否有 URL 未标出的更高档位
-        master_levels = []
-        if len(urls) > 1 and masters and not res_items:
-            master_levels = parse_hls_levels(masters[0], referer)
-        if len(urls) > 1 and log:
-            log(f"  同源多档合并：{len(urls)} 条 → 1 条（按最高清晰度）")
 
         if res_items:
             res_items.sort(key=lambda x: x[0], reverse=True)
-            best_h, best_label, best_url = res_items[0]
-            # 主清单若实测有更高档，则优先保留主清单（下载时自动选最高子流）
+            best_h = res_items[0][0]
+            lv = parse_hls_levels(masters[0], referer) if masters else []
+            top_h = max((x[0] for x in lv), default=0)
+            # 主清单若实测有更高档，则把主清单放在首位并默认勾选（下载时自动选最高子流）
+            if masters and top_h > best_h:
+                result.append((masters[0], f"最高{top_h}p", True))
+                for _, label, u in res_items:
+                    result.append((u, label, False))
+                if log:
+                    log(f"  同源多档：主清单含更高档 {top_h}p，共 {1 + len(res_items)} 档可选")
+                continue
+            for i, (_, label, u) in enumerate(res_items):
+                result.append((u, label, i == 0))
+            # 主清单未超过已知最高档时也列出，供用户切换「自动最高」
             if masters:
-                lv = parse_hls_levels(masters[0], referer)
-                if lv and max(x[0] for x in lv) > best_h:
-                    top = max(lv, key=lambda x: x[0])
-                    result.append((masters[0], f"最高{top[0]}p"))
-                    if log:
-                        log(f"  主清单含更高档 {top[0]}p，改保留主清单")
-                    continue
-            result.append((best_url, best_label))
+                result.append((masters[0], f"最高{top_h}p" if top_h > 0 else "主清单", False))
+            if (len(res_items) > 1 or masters) and log:
+                labels = " / ".join(x[1] for x in res_items) + (" / 主清单" if masters else "")
+                log(f"  同源多档：列出 {len(result) - start} 个选项（{labels}），默认勾选最高档")
         elif masters:
-            lv = master_levels or parse_hls_levels(masters[0], referer)
-            label = f"最高{max(x[0] for x in lv)}p" if lv and max(x[0] for x in lv) > 0 else ""
-            result.append((masters[0], label))
+            lv = parse_hls_levels(masters[0], referer)
+            if lv and len(lv) > 1:
+                lv.sort(key=lambda x: x[0], reverse=True)
+                for i, (h, _, u) in enumerate(lv):
+                    label = f"{h}p" if h > 0 else ""
+                    result.append((u, label, i == 0))
+                if log:
+                    labels = " / ".join(f"{x[0]}p" for x in lv if x[0] > 0)
+                    log(f"  HLS 主清单展开 {len(lv)} 个分辨率（{labels}），默认勾选最高档")
+            else:
+                label = f"最高{max(x[0] for x in lv)}p" if lv and max(x[0] for x in lv) > 0 else ""
+                result.append((masters[0], label, True))
         else:
             for u in urls:
-                result.append((u, ""))
+                result.append((u, "", True))
     return result
 
 
@@ -708,9 +769,12 @@ def _win_system_proxy():
         return ""
 
 
-def detect_proxy():
-    """探测可用代理：显式 VG_HTTP_PROXY > 环境变量(HTTPS/HTTP_PROXY) > Windows 系统代理。
+def detect_proxy(explicit=None):
+    """探测可用代理：显式参数 > VG_HTTP_PROXY > 环境变量 > Windows 系统代理。
     Lightpanda 是独立进程，不读系统代理，必须显式 --http-proxy 传入。"""
+    p = (explicit or "").strip()
+    if p:
+        return p if "://" in p else "http://" + p
     p = os.environ.get("VG_HTTP_PROXY", "").strip()
     if p:
         return p
@@ -719,6 +783,25 @@ def detect_proxy():
         if v and not v.startswith("no_proxy"):
             return v
     return _win_system_proxy()
+
+
+# TLS 握手/域名级阻断特征：CONNECT 200 后对端直接 RST/EOF，常见于 SNI/Host 过滤
+_TLS_BLOCK_RE = re.compile(
+    r"(curl:\s*\(35\)|schannel:\s*failed to receive handshake|"
+    r"Connection was reset|UNEXPECTED_EOF_WHILE_READING|"
+    r"SSL connect error|ssl handshake failed|Empty reply from server|"
+    r"curl:\s*\(52\)|curl:\s*\(56\)|SslConnectError)", re.I)
+
+
+def is_tls_blocked(err_text):
+    """判断错误信息是否为 TLS 握手/域名级阻断（非页面解析失败）。"""
+    return bool(err_text and _TLS_BLOCK_RE.search(str(err_text)))
+
+
+TLS_BLOCK_HINT = (
+    "网络出口阻断：TLS 握手被对端断开（SNI/Host 级，代理与直连均失败）。"
+    "请在界面「代理」框换用可访问的出口，或在浏览器打开后「另存为 HTML」粘贴到②源码框"
+)
 
 
 def _pow_challenge_info(html):
@@ -751,45 +834,167 @@ def _pow_solve(html, max_seconds=15, limit=50000000):
     return None
 
 
+def _parse_http_step(raw):
+    """解析 curl -i 的单步响应（跳过 CONNECT 200 隧道行），返回 (状态码, 响应头文本, body字节)。"""
+    try:
+        ms = list(re.finditer(rb"(?m)^HTTP/1\.[01] (\d{3})[^\r\n]*\r?\n", raw))
+        if not ms:
+            return 0, "", raw
+        last = ms[-1]
+        status = int(last.group(1))
+        end = raw.find(b"\r\n\r\n", last.end())
+        sep = 4
+        if end < 0:
+            end = raw.find(b"\n\n", last.end())
+            sep = 2
+        if end < 0:
+            return status, "", b""
+        headers = raw[last.end():end].decode("utf-8", "replace")
+        return status, headers, raw[end + sep:]
+    except Exception:
+        return 0, "", raw
+
+
+def _header_get(headers, name):
+    m = re.search(r"(?im)^" + re.escape(name) + r":\s*(.+?)\s*$", headers or "")
+    return m.group(1).strip() if m else ""
+
+
+def _curl_step(u, referer, timeout, cookie="", noproxy=False, proxy=""):
+    """单步 HTTP 抓取（不自动跟随重定向），返回 (状态, 响应头, body, err)。
+    不跟随重定向是必须的：curl -L 跨域名跳转会剥离手工 Cookie，导致 PoW 通关失效。
+    """
+    if not CURL:
+        return 0, "", b"", "curl 不可用"
+    cmd = [CURL, "-sSi", "--compressed", "--max-time", str(int(timeout))]
+    if noproxy:
+        cmd += ["--noproxy", "*"]
+    elif proxy:
+        cmd += ["--proxy", proxy]
+    hdrs = browser_headers(u, referer, page_mode=True)
+    if cookie:
+        hdrs["Cookie"] = cookie
+    for k, v in hdrs.items():
+        cmd += ["-H", f"{k}: {v}"]
+    cmd += ["--", u]
+    try:
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           timeout=timeout + 8, creationflags=NO_WIN)
+        status, headers, body = _parse_http_step(r.stdout or b"")
+        return status, headers, body, r.stderr.decode("utf-8", "replace")
+    except Exception as e:
+        return 0, "", b"", str(e)
+
+
+def _fetch_with_pow(url, timeout=90, proxy=""):
+    """curl 单步抓取 + 本地 PoW 通关 + 手动跟随站群 301 重定向。
+    返回 (html, 说明, 最终URL)；空 html 时说明包含失败原因。
+
+    v1.3.4 实测修复（center.yyrlqucqp.cc / 海角站群）：
+      1) 源域返回 301 到轮换域名（center/pqguz.eqfqbksog.cc）；
+      2) 目标域返回 403 PoW 挑战页（hjv Cookie，SHA-256 前 3 位 000）；
+      3) 旧实现把 Cookie 记在源域且用 curl -L 跨域跳转，Cookie 被剥离 → 反复 403；
+      4) 现按「单步请求 → 手动跳转 → 当前域求解 PoW → 带 Cookie 重试当前域」闭环处理。
+    """
+    if not CURL:
+        return "", "", ""
+    cur = url
+    cookie = ""
+    pow_tries = {}
+    pow_note = ""
+    redirects = 0
+    timeouts = 0
+    steps = 0
+    last_err = ""
+    probe_timeout = min(10, timeout)
+    while steps < 10:
+        steps += 1
+        status, hdrs, body, cerr = _curl_step(cur, "", probe_timeout,
+                                              cookie=cookie, proxy=proxy)
+        text = body.decode("utf-8", "replace")
+        loc = _header_get(hdrs, "location")
+
+        # 1) 手动跟随重定向；跨域时清空旧 Cookie，由新域下发自身 PoW 挑战
+        if status in (301, 302, 303, 307, 308) and loc:
+            nxt = urljoin(cur, loc)
+            old_host = (urlparse(cur).netloc or "").lower().split(":")[0]
+            new_host = (urlparse(nxt).netloc or "").lower().split(":")[0]
+            if new_host != old_host:
+                cookie = ""
+                pow_tries.clear()
+                pow_note = ""
+            cur = nxt
+            redirects += 1
+            continue
+
+        # 2) PoW 挑战：本地秒解并带 Cookie 立即重试当前 URL
+        info = _pow_challenge_info(text)
+        if info:
+            ckey = ((urlparse(cur).netloc or "").lower().split(":")[0], info[1])
+            if pow_tries.get(ckey, 0) >= 2:
+                return "", "站点要求JS PoW验证，自动求解后仍被拦截", cur
+            pow_tries[ckey] = pow_tries.get(ckey, 0) + 1
+            solved = _pow_solve(text)
+            if not solved:
+                return "", "站点要求JS PoW验证，自动求解失败", cur
+            name, val = solved
+            host = (urlparse(cur).netloc or "").lower().split(":")[0]
+            cookie = f"{name}={val}"
+            pow_note = f"PoW自动通关({name}={val})"
+            POW_COOKIES[host] = cookie
+            continue
+
+        # 3) 成功拿到页面
+        if status == 200 and text.strip():
+            notes = [pow_note] if pow_note else []
+            if redirects:
+                notes.append(f"重定向{redirects}次→{urlparse(cur).netloc}")
+            return text, " ".join(notes) or "curl快速抓取", cur
+
+        # 4) CloudFront 偶发 0 字节挂起（curl 28）：换连接重试一次，仍超时则直连对照并给出诊断
+        if "curl: (28)" in cerr or "timed out" in cerr.lower():
+            timeouts += 1
+            if timeouts <= 1:
+                last_err = "连接超时，重试中"
+                continue
+            dstatus, _, dbody, derr = _curl_step(cur, "", min(6, probe_timeout),
+                                                 cookie=cookie, noproxy=True)
+            if dbody.strip() and not is_tls_blocked(derr):
+                return dbody.decode("utf-8", "replace"), "直连抓取成功", cur
+            return "", "网络出口无响应（代理与直连均超时）：请更换可用代理，或用浏览器另存 HTML 粘贴到②源码框", cur
+
+        # 5) TLS 握手/域名级阻断
+        if is_tls_blocked(cerr) and not text.strip():
+            dstatus, _, dbody, derr = _curl_step(cur, "", min(8, probe_timeout),
+                                                 cookie=cookie, noproxy=True)
+            if dbody.strip() and not is_tls_blocked(derr):
+                return dbody.decode("utf-8", "replace"), "直连抓取成功", cur
+            return "", TLS_BLOCK_HINT, cur
+
+        last_err = f"HTTP {status}" if status else (cerr.strip()[:160] or last_err)
+        break
+    return "", last_err or "页面抓取失败", cur
+
+
 def fetch_html(lp_path, url, timeout=90):
     """抓取页面 HTML。
 
-    v1.3.0 实测修正：部分站点（eh3wn.oixrsybq.cc）的 JS PoW 挑战叠加
-    Vue SSR 畸形 script，会让 Lightpanda 长时间挂起（最长 90s）或崩溃。
-    因此改为「curl 快速探测 + PoW 即时通关优先，Lightpanda 仅作 JS 渲染兜底」。
+    v1.3.4 实测修正：站群（center.yyrlqucqp.cc）采用「301 域名轮换 + PoW 挑战」，
+    优先走单步 curl + 本地 PoW 闭环（毫秒级完成），Lightpanda 仅作纯 JS 渲染兜底。
     """
     if not re.match(r"^https?://", url, re.I):
         return "", "仅支持 http(s) 页面地址"
     probe_timeout = min(15, timeout)
+    proxy = detect_proxy()
 
-    # 1) curl 快速探测：不执行 JS，但对 PoW 挑战可本地秒解、绝不卡死
-    if CURL:
-        try:
-            text = _curl_probe(url, "", probe_timeout).decode("utf-8", "replace")
-            if text.strip():
-                if _pow_challenge_info(text):
-                    solved = _pow_solve(text)
-                    host = (urlparse(url).netloc or "").lower().split(":")[0]
-                    if solved:
-                        name, val = solved
-                        POW_COOKIES[host] = f"{name}={val}"
-                        try:
-                            ok = _curl_bytes(url, "", probe_timeout).decode("utf-8", "replace")
-                            if ok.strip() and not _pow_challenge_info(ok):
-                                return ok, f"PoW自动通关({name}={val})"
-                        except Exception as e:
-                            POW_COOKIES.pop(host, None)
-                            return "", f"PoW求解成功但重取失败({name}={val}): {e}"
-                    return text, "站点要求JS PoW验证，自动求解失败"
-                # curl 已拿到能解出视频的完整页面时直接返回，跳过易卡死的 Lightpanda
-                if len(text.strip()) > 500 and "<html" in text.lower():
-                    try:
-                        if extract_videos(text, url):
-                            return text, "curl快速抓取"
-                    except Exception:
-                        pass
-        except Exception:
-            pass
+    # 1) curl 单步 + PoW 通关 + 手动跟随重定向（毫秒级，绝不卡死）
+    fast_html, fast_err, final_url = _fetch_with_pow(url, timeout, proxy)
+    if fast_html.strip():
+        LAST_FETCH_INFO[url] = {"final_url": final_url, "note": fast_err}
+        return fast_html, fast_err
+    if ("出口无响应" in fast_err or fast_err == TLS_BLOCK_HINT
+            or "自动求解" in fast_err or is_tls_blocked(fast_err)):
+        return "", fast_err
 
     # 2) Lightpanda JS 渲染兜底（超时收紧，避免长时间无响应）
     lp_timeout = min(30, timeout)
@@ -942,20 +1147,28 @@ def _curl_bytes(u, referer, timeout):
     return r.stdout
 
 
-def _curl_probe(u, referer, timeout):
-    """允许 4xx 的裸抓取，用于读取 PoW 挑战页/错误页响应体。"""
+def _curl_probe_ex(u, referer, timeout, noproxy=False):
+    """允许 4xx 的裸抓取，返回 (stdout, stderr, returncode)。"""
     if not CURL:
-        return b""
+        return b"", "curl 不可用", -1
     cmd = [CURL, "-sSL", "--max-time", str(int(timeout))]
+    if noproxy:
+        cmd += ["--noproxy", "*"]
     for k, v in browser_headers(u, referer).items():
         cmd += ["-H", f"{k}: {v}"]
     cmd.append(u)
     try:
         r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                            timeout=timeout + 10, creationflags=NO_WIN)
-        return r.stdout or b""
-    except Exception:
-        return b""
+        return r.stdout or b"", r.stderr.decode("utf-8", "replace"), r.returncode
+    except Exception as e:
+        return b"", str(e), -1
+
+
+def _curl_probe(u, referer, timeout):
+    """允许 4xx 的裸抓取，用于读取 PoW 挑战页/错误页响应体。"""
+    body, _, _ = _curl_probe_ex(u, referer, timeout)
+    return body
 
 
 def _get_bytes(u, referer, timeout=60, retries=2):
@@ -1396,6 +1609,13 @@ class App:
         self._cur_thumb = None    # 防止 PhotoImage 被 GC
         self.clip_watch = True    # 剪贴板自动识别开关（默认开启）
         self._last_clip = ""      # 上一次读到的剪贴板内容
+        self.url_results = {}     # 网址 -> 最近一次扫描是否识别到视频（False 即标红）
+        self._base_proxy = detect_proxy()  # 启动时的默认代理，用于「清除代理」恢复
+        self.scanning = False     # 扫描/重新识别进行中，避免重复点击
+        saved_proxy = load_proxy_setting()
+        if saved_proxy:
+            for k in ("VG_HTTP_PROXY", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
+                os.environ[k] = saved_proxy
         self._build_ui()
         # 剪贴板默认开启：先记录当前内容，避免把开机前复制的旧网址误加进来
         self._last_clip = self._clipboard_text()
@@ -1442,7 +1662,7 @@ class App:
         self.cancel_btn = ttk.Button(row1, text="取消下载", command=self.cancel_download, state="disabled")
         self.cancel_btn.pack(side="left", padx=4)
 
-        # 第二行：总在最前 + 剪贴板监听开关
+        # 第二行：总在最前 + 剪贴板监听开关 + 自定义代理（换出口绕过域名阻断）
         row2 = ttk.Frame(top)
         row2.pack(fill="x", pady=(6, 0))
         self.topmost = False
@@ -1450,17 +1670,31 @@ class App:
         self.top_btn.pack(side="left")
         self.clip_btn = ttk.Button(row2, text="剪贴板监听：开", command=self.toggle_clipboard)
         self.clip_btn.pack(side="left", padx=6)
-        ttk.Label(row2, text="浏览器与 ffmpeg 自动查找；复制的网址会自动粘贴到下方网址框；双击已下载项可用系统播放器打开",
+        ttk.Label(row2, text="代理:", padding=(12, 0, 2, 0)).pack(side="left")
+        self.proxy_var = tk.StringVar(value=load_proxy_setting() or self._base_proxy)
+        proxy_entry = ttk.Entry(row2, textvariable=self.proxy_var, width=26)
+        proxy_entry.pack(side="left", padx=2)
+        proxy_entry.bind("<Return>", lambda e: self.apply_proxy())
+        ttk.Button(row2, text="应用代理", command=self.apply_proxy).pack(side="left", padx=2)
+        ttk.Label(row2, text="留空=自动；域名被阻断时可换可用出口",
                   foreground="#555").pack(side="left", padx=10)
 
         f1 = ttk.LabelFrame(self.root, text="① 输入网址（每行一个）", padding=8)
         f1.pack(side="top", fill="x", padx=8, pady=4)
         self.url_text = tk.Text(f1, height=5, wrap="none")
+        self.url_text.tag_configure("fail", foreground="#d00")  # 未识别到视频的网址标红
         self.url_text.pack(fill="x")
+        self.url_text.bind("<KeyRelease>", lambda e: self._update_rescan_state())
         btn1 = ttk.Frame(f1)
         btn1.pack(fill="x", pady=4)
-        ttk.Button(btn1, text="扫描识别（网址+源码）", command=self.start_scan).pack(side="left")
-        ttk.Button(btn1, text="清空网址", command=lambda: self.url_text.delete("1.0", "end")).pack(side="left", padx=6)
+        self.scan_btn = ttk.Button(btn1, text="扫描识别（网址+源码）", command=self.start_scan)
+        self.scan_btn.pack(side="left")
+        self.rescan_btn = ttk.Button(btn1, text="重新识别失败网址",
+                                     command=self.rescan_failed, state="disabled")
+        self.rescan_btn.pack(side="left", padx=6)
+        self.fail_var = tk.StringVar(value="")
+        ttk.Label(btn1, textvariable=self.fail_var, foreground="#d00").pack(side="left", padx=(2, 6))
+        ttk.Button(btn1, text="清空网址", command=self.clear_urls).pack(side="left", padx=6)
         ttk.Label(btn1, text="扫描识别封面与时长，下载统一 MP4",
                   foreground="#555").pack(side="left", padx=10)
 
@@ -1490,11 +1724,12 @@ class App:
         left = ttk.Frame(paned)
         # 列：删掉"视频地址"列，末尾新增"下载状态"列。
         # 失败状态显示为红色"失败·点击重试"样式，点击该单元格即可重新解析并下载。
-        cols = ("sel", "idx", "title", "dur", "source", "status")
+        cols = ("sel", "idx", "title", "dur", "res", "source", "status")
         self.tree = ttk.Treeview(left, columns=cols, show="headings", selectmode="browse")
         for c, txt, w, anc in (("sel", "✓", 34, "center"), ("idx", "#", 38, "center"),
-                               ("title", "网页标题", 250, "w"), ("dur", "时长", 66, "center"),
-                               ("source", "来源网页", 300, "w"), ("status", "下载状态", 104, "center")):
+                               ("title", "网页标题", 230, "w"), ("dur", "时长", 66, "center"),
+                               ("res", "分辨率", 72, "center"),
+                               ("source", "来源网页", 280, "w"), ("status", "下载状态", 104, "center")):
             self.tree.heading(c, text=txt)
             self.tree.column(c, width=w, anchor=anc)
         # 状态列 tag 着色：成功绿、失败红、下载中蓝；失败项加下划线模拟按钮
@@ -1545,6 +1780,24 @@ class App:
         self.topmost = not self.topmost
         self.root.attributes("-topmost", self.topmost)
         self.top_btn.configure(text="总在最前：开" if self.topmost else "总在最前：关")
+
+    def apply_proxy(self):
+        """应用自定义代理：同时影响 curl 子进程与 Lightpanda，并持久化到 settings.json。"""
+        val = self.proxy_var.get().strip()
+        if val and "://" not in val:
+            val = "http://" + val
+        if val and not re.match(r"^https?://[^/\s:]+(:\d+)?/?$", val, re.I):
+            messagebox.showwarning("代理格式错误",
+                                   "请输入如 http://127.0.0.1:7890 的代理地址，或留空使用自动探测")
+            return
+        effective = val or self._base_proxy
+        for k in ("VG_HTTP_PROXY", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
+            if effective:
+                os.environ[k] = effective
+            else:
+                os.environ.pop(k, None)
+        save_proxy_setting(val)
+        self.status.set(f"代理已应用：{effective}" if effective else "代理已清除（自动探测）")
 
     # ---------- 剪贴板自动识别 ----------
     def toggle_clipboard(self):
@@ -1608,6 +1861,7 @@ class App:
         prefix = "\n" if cur and not cur.endswith("\n") else ""
         self.url_text.insert("end", prefix + "\n".join(found))
         self.url_text.see("end")
+        self._update_rescan_state()
         self.status.set(f"剪贴板：已自动粘贴 {len(found)} 个网址（重复已跳过）")
 
     def pick_lp(self):
@@ -1642,8 +1896,8 @@ class App:
         if not iid:
             return
         idx = int(iid) - 1
-        # 状态列（第6列 #6）点击失败项 -> 重新解析并下载
-        if col == "#6" and 0 <= idx < len(self.items) and self.items[idx].get("status") == "失败":
+        # 状态列（第7列 #7）点击失败项 -> 重新解析并下载
+        if col == "#7" and 0 <= idx < len(self.items) and self.items[idx].get("status") == "失败":
             self.retry_one(idx)
             return "break"
         if col != "#1":
@@ -1656,7 +1910,7 @@ class App:
         """鼠标移到失败项的状态单元格时变成手型，提示可点击重试。"""
         iid = self.tree.identify_row(event.y)
         col = self.tree.identify_column(event.x)
-        if iid and col == "#6":
+        if iid and col == "#7":
             idx = int(iid) - 1
             if 0 <= idx < len(self.items) and self.items[idx].get("status") == "失败":
                 self.tree.configure(cursor="hand2")
@@ -1924,7 +2178,8 @@ class App:
                 st_txt, tag = "待下载", ""
             self.tree.insert("", "end", iid=str(i), tags=(tag,) if tag else (), values=(
                 "✓" if it["selected"] else "☐", i, it.get("title", "")[:40],
-                it.get("duration_str", "--:--"), it["source"], st_txt))
+                it.get("duration_str", "--:--"), it.get("resolution", "") or "--",
+                it["source"], st_txt))
         sel = sum(1 for it in self.items if it["selected"])
         ok = sum(1 for it in self.items if it.get("status") == "成功")
         fail = sum(1 for it in self.items if it.get("status") == "失败")
@@ -1949,7 +2204,8 @@ class App:
         else:
             self.cover_lbl.configure(image="", text="（无封面 / 探测中…）")
         self.cover_title.set(it.get("title", "")[:60])
-        self.cover_meta.set(f"时长 {it.get('duration_str', '--:--')}   |   格式 {it.get('fmt', 'MP4')}")
+        res = it.get("resolution", "") or "--"
+        self.cover_meta.set(f"时长 {it.get('duration_str', '--:--')}   |   分辨率 {res}   |   格式 {it.get('fmt', 'MP4')}")
 
     def log(self, s):
         self.msg_q.put(("log", s))
@@ -1998,12 +2254,80 @@ class App:
                 elif kind == "retry_done":
                     # 单项重试完成：只更新状态栏，不弹完成框（避免打断）
                     self.status.set(m[1])
+                elif kind == "url_result":
+                    self._mark_url_result(m[1], m[2], m[3] if len(m) > 3 else "")
+                elif kind == "scan_done":
+                    self.scanning = False
+                    self.scan_btn.configure(state="normal")
+                    self._update_rescan_state()
         except queue.Empty:
             pass
         self.root.after(100, self._drain_queue)
 
     # ---------- scan ----------
+    def _failed_urls(self):
+        """从网址框读取当前标记失败或已知识别失败的网址（去重保序）。"""
+        lines = self.url_text.get("1.0", "end").splitlines()
+        out, seen = [], set()
+        for i, line in enumerate(lines, 1):
+            u = line.strip()
+            if not u or u in seen:
+                continue
+            marked = "fail" in self.url_text.tag_names(f"{i}.0")
+            known_fail = self.url_results.get(u) is False
+            if marked or known_fail:
+                seen.add(u)
+                out.append(u)
+        return out
+
+    def _update_rescan_state(self):
+        failed = self._failed_urls()
+        self.rescan_btn.configure(state="normal" if failed and not self.scanning else "disabled")
+        self.fail_var.set(f"识别失败 {len(failed)} 个（已标红）" if failed else "")
+
+    def _mark_url_result(self, page, ok, hint=""):
+        """按识别结果更新网址框对应行的红色标记；失败原因同时回显到状态栏。"""
+        if not page:
+            return
+        self.url_results[page] = bool(ok)
+        for i, line in enumerate(self.url_text.get("1.0", "end").splitlines(), 1):
+            if line.strip() == page:
+                s, e = f"{i}.0", f"{i}.end"
+                if ok:
+                    self.url_text.tag_remove("fail", s, e)
+                else:
+                    self.url_text.tag_add("fail", s, e)
+        self._update_rescan_state()
+        if not ok and hint:
+            self.status.set(f"识别失败（{page[:48]}）：{hint[:140]}")
+
+    def _clear_url_marks(self):
+        self.url_text.tag_remove("fail", "1.0", "end")
+        self.url_results.clear()
+        self._update_rescan_state()
+
+    def clear_urls(self):
+        self.url_text.delete("1.0", "end")
+        self._clear_url_marks()
+
+    def _start_scan_thread(self, tasks, lp, append=False):
+        self.scanning = True
+        self.scan_btn.configure(state="disabled")
+        self.rescan_btn.configure(state="disabled")
+        self.scan_stop.clear()
+
+        def _run():
+            try:
+                self._scan_worker(tasks, lp, append)
+            finally:
+                self.msg_q.put(("scan_done",))
+
+        threading.Thread(target=_run, daemon=True).start()
+
     def start_scan(self):
+        if self.scanning:
+            messagebox.showinfo("提示", "正在扫描中，请稍候")
+            return
         urls = [u.strip() for u in self.url_text.get("1.0", "end").splitlines() if u.strip()]
         pasted = self.src_text.get("1.0", "end").strip()
         if not urls and not pasted:
@@ -2020,20 +2344,39 @@ class App:
             return
         self.items = []
         self._refresh_tree()
-        self.scan_stop.clear()
-        threading.Thread(target=self._scan_worker, args=(tasks, lp), daemon=True).start()
+        self._clear_url_marks()
+        self._start_scan_thread(tasks, lp, append=False)
 
-    def _scan_worker(self, tasks, lp):
+    def rescan_failed(self):
+        """只重新识别标红的失败网址，识别到的视频追加到现有列表。"""
+        if self.scanning:
+            return
+        failed = self._failed_urls()
+        if not failed:
+            messagebox.showinfo("提示", "没有识别失败的网址")
+            return
+        lp = self.lp_var.get().strip()
+        need_browser = any(not is_local_source(p) for p in failed)
+        if need_browser and (not lp or not os.path.isfile(lp)):
+            messagebox.showerror("错误", "未找到 lightpanda.exe，请手动指定路径")
+            return
+        self.log(f"重新识别 {len(failed)} 个失败网址…")
+        self._start_scan_thread([(u, "") for u in failed], lp, append=True)
+
+    def _scan_worker(self, tasks, lp, append=False):
         added = 0
         for n, (page, pasted_html) in enumerate(tasks, 1):
             label = "粘贴的网页源码" if pasted_html else page
             self.log(f"扫描 {n}/{len(tasks)}: {label}")
             # v1.3.0：粘贴源码框/剪贴板里如果是 ffdl: 载荷，走独立解析管线
-            if pasted_html and HAS_FFDL and FFDL.FFDL_PREFIX_RE.match(pasted_html.strip()):
+            # 注意：网页源码开头偶尔混入截断的 ffdl: 残段，含 HTML 标签时仍按网页解析
+            _stripped = pasted_html.strip() if pasted_html else ""
+            _is_html = bool(re.search(r"<!doctype|<html[\s>]|<head[\s>]", _stripped[:3000], re.I))
+            if pasted_html and HAS_FFDL and not _is_html and FFDL.FFDL_PREFIX_RE.match(_stripped):
                 res = FFDL.parse_ffdl(pasted_html)
                 title, og, source_ref = ("ffdl 解析结果", None, "")
                 if res["ok"]:
-                    pairs = [(u, "") for u in res["videos"]]
+                    pairs = [(u, "", True) for u in res["videos"]]
                     self.log(f"  ffdl 解析成功（{res['kind']}）：{len(pairs)} 条视频链接")
                 else:
                     diag = res.get("diag") or {}
@@ -2043,6 +2386,7 @@ class App:
                              + (f"（熵={diag.get('entropy')}，长度={diag.get('length')}）" if diag else ""))
                     if diag and diag.get("report"):
                         self.log("  " + diag["report"].replace("\n", "\n  "))
+                    self.msg_q.put(("url_result", page, False))
                     continue
             else:
                 if pasted_html:
@@ -2058,22 +2402,26 @@ class App:
                         self.log(f"  从源码还原页面地址: {source_ref}")
                 else:
                     html, err = fetch_html(lp, page)
-                    source_ref = page
-                    if err and any(k in err for k in ("PoW", "失败", "超时", "兜底")):
+                    # 站群 301 轮换域名后，用最终地址做 Referer/来源链接
+                    source_ref = (LAST_FETCH_INFO.get(page, {}).get("final_url") or page)
+                    if err and any(k in err for k in ("PoW", "失败", "超时", "兜底", "阻断", "通关", "重定向")):
                         self.log(f"  {err}")
                 if not html:
                     self.log(f"  失败: {err}")
+                    self.msg_q.put(("url_result", page, False, err))
                     continue
                 title, og = extract_page_meta(html)
                 vids = extract_videos(html, source_ref)
                 pairs = select_video_variants(vids, source_ref, log=self.log)
+                if not pairs and any(k in html for k in ("付费视频解锁", "帖子付费解锁", "paidInfoError")):
+                    self.log("  页面视频需登录/付费解锁，源码中无播放地址（非识别程序故障）")
                 self.log(f"  发现 {len(pairs)} 个视频（原始 {len(vids)} 条），网页标题：{title[:36]}")
-            for vi, (v, res_label) in enumerate(pairs, 1):
+            self.msg_q.put(("url_result", page, bool(pairs)))
+            for vi, (v, res_label, sel_default) in enumerate(pairs, 1):
                 tag = hashlib.md5(v.encode("utf-8")).hexdigest()[:12]
                 vt = title if len(pairs) == 1 else f"{title} [{vi}]"
-                if res_label:
-                    vt = f"{vt} · {res_label}"
-                it = {"url": v, "source": source_ref, "title": vt, "selected": True,
+                it = {"url": v, "source": source_ref, "title": vt, "selected": sel_default,
+                      "resolution": res_label,
                       "duration": 0, "duration_str": "--:--", "thumb": None,
                       "tag": tag, "og": og, "fmt": "MP4",
                       "status": "", "no": len(self.items) + 1}
@@ -2081,13 +2429,17 @@ class App:
                 idx = len(self.items) - 1
                 self.msg_q.put(("refresh",))
                 # 探测封面与时长
-                self.log(f"  探测封面 {added+1}: {vt[:30]}")
+                self.log(f"  探测封面 {added+1}: {vt[:30]}"
+                         + (f"（{res_label}）" if res_label else ""))
                 dur, thumb = probe_video(v, source_ref, og, tag)
                 is_m3u8 = v.lower().split("?")[0].endswith(".m3u8")
                 fmt_label = "HLS→MP4" if is_m3u8 else ("MP4" if v.lower().split("?")[0].endswith(".mp4") else "转MP4")
                 self.msg_q.put(("meta", idx, dur, thumb, fmt_label))
                 added += 1
-        self.log(f"扫描完成，共 {len(self.items)} 个视频（封面/时长已就绪）")
+        if append:
+            self.log(f"重新识别完成，新增 {added} 个视频，列表共 {len(self.items)} 个")
+        else:
+            self.log(f"扫描完成，共 {len(self.items)} 个视频（封面/时长已就绪）")
 
     # ---------- download ----------
     def start_download(self):
@@ -2145,7 +2497,8 @@ class App:
         self.msg_q.put(("refresh",))
         self.msg_q.put(("log", f"[{label}] 开始下载: {title[:42]}"))
 
-        name = safe_filename_from_title(title, url, seq)
+        res = it.get("resolution", "")
+        name = safe_filename_from_title(f"{title} {res}".strip(), url, seq)
         final = os.path.join(outdir, name)
         if os.path.exists(final):
             if overwrite:
