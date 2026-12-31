@@ -2,6 +2,19 @@
 
 网页识别下载器（Windows GUI）各版本变更记录。仅用于下载你有权访问的公开内容。
 
+## [v1.3.4] - 2026-12-31（分支分析修复版，未合并）
+
+### 修复（`center.yyrlqucqp.cc` / 海角站群无法识别）
+
+| 项目 | 说明 |
+|---|---|
+| 301 域名轮换 + PoW 闭环 | 改用 curl 单步请求、手动跟随 `301`（源域轮换到 `center.eqfqbksog.cc` 等），在**当前域**本地求解 `hjv` PoW 并带 Cookie 重试；修复跨域 `curl -L` 剥离 Cookie 导致反复 403 的问题 |
+| 页面导航请求头 | 页面抓取使用 `Sec-Fetch-Dest: document` / `Sec-Fetch-Mode: navigate` 等浏览器导航头，与 m3u8/key 资源请求头分离 |
+| 超时与阻断诊断 | CloudFront 偶发 0 字节挂起（curl 28）自动换连接重试并做直连对照；出口阻断立即给出明确提示 |
+| 来源地址与付费提示 | 识别成功后将来源链接更新为 301 后的最终地址；页面为付费/登录解锁且无直链时输出明确说明 |
+
+详见 `docs/CENTER_YYRLQUCQP_POW_ANALYSIS.md`。验证：三网址真实网络回归 9 PASS / 0 FAIL，历史回归 145 PASS / 0 FAIL。
+
 ## [v1.3.3] - 2026-12-27（测试版）
 
 ### 新增

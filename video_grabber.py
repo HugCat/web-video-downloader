@@ -54,6 +54,8 @@ SSL_CTX.verify_mode = ssl.CERT_NONE
 APP_TITLE = "网页识别下载器(v1.3.3 测试版)"
 # 站点 JS PoW 通关后获得的 Cookie，按 host 保存，供后续 m3u8/key 请求复用
 POW_COOKIES = {}
+# 记录最近一次页面抓取的最终 URL（站群 301 轮换域名时用于 Referer / 来源链接）
+LAST_FETCH_INFO = {}
 THUMB_MAX = (380, 440)          # 封面缩略图最大尺寸
 COVER_FIT = (400, 460)          # 界面预览框上限（显示时按此比例缩放，支持放大旧缓存）
 THUMB_DIRNAME = "thumbs"        # 缩略图缓存目录
@@ -73,8 +75,10 @@ ABS_VIDEO_RE = VIDEO_RE
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/122 Safari/537.36"
 
 
-def browser_headers(target="", referer=""):
-    """浏览器风格请求头。部分 CDN 校验 Origin/Sec-Fetch，只有 UA+Referer 会 403。"""
+def browser_headers(target="", referer="", page_mode=False):
+    """浏览器风格请求头。部分 CDN 校验 Origin/Sec-Fetch，只有 UA+Referer 会 403。
+    page_mode=True 时使用页面导航头（海角/站群 CloudFront 边缘会区分导航与资源请求）。
+    """
     origin = ""
     try:
         rp = urlparse(referer or "")
@@ -86,15 +90,19 @@ def browser_headers(target="", referer=""):
         same = False
     headers = {
         "User-Agent": UA,
-        "Accept": "*/*",
+        "Accept": ("text/html,application/xhtml+xml,application/xml;q=0.9,"
+                   "image/avif,image/webp,*/*;q=0.8") if page_mode else "*/*",
         "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-        "Sec-Fetch-Dest": "empty",
-        "Sec-Fetch-Mode": "cors",
-        "Sec-Fetch-Site": "same-origin" if same else "cross-site",
+        "Sec-Fetch-Dest": "document" if page_mode else "empty",
+        "Sec-Fetch-Mode": "navigate" if page_mode else "cors",
+        "Sec-Fetch-Site": "none" if page_mode else ("same-origin" if same else "cross-site"),
     }
+    if page_mode:
+        headers["Upgrade-Insecure-Requests"] = "1"
+        headers["Connection"] = "close"
     if referer:
         headers["Referer"] = referer
-    if origin:
+    if origin and not page_mode:
         headers["Origin"] = origin
     # 复用站点 JS PoW 通关后获得的 Cookie（按 host 精确/子域匹配）
     ck = _pow_cookie_for(target)
@@ -826,55 +834,167 @@ def _pow_solve(html, max_seconds=15, limit=50000000):
     return None
 
 
+def _parse_http_step(raw):
+    """解析 curl -i 的单步响应（跳过 CONNECT 200 隧道行），返回 (状态码, 响应头文本, body字节)。"""
+    try:
+        ms = list(re.finditer(rb"(?m)^HTTP/1\.[01] (\d{3})[^\r\n]*\r?\n", raw))
+        if not ms:
+            return 0, "", raw
+        last = ms[-1]
+        status = int(last.group(1))
+        end = raw.find(b"\r\n\r\n", last.end())
+        sep = 4
+        if end < 0:
+            end = raw.find(b"\n\n", last.end())
+            sep = 2
+        if end < 0:
+            return status, "", b""
+        headers = raw[last.end():end].decode("utf-8", "replace")
+        return status, headers, raw[end + sep:]
+    except Exception:
+        return 0, "", raw
+
+
+def _header_get(headers, name):
+    m = re.search(r"(?im)^" + re.escape(name) + r":\s*(.+?)\s*$", headers or "")
+    return m.group(1).strip() if m else ""
+
+
+def _curl_step(u, referer, timeout, cookie="", noproxy=False, proxy=""):
+    """单步 HTTP 抓取（不自动跟随重定向），返回 (状态, 响应头, body, err)。
+    不跟随重定向是必须的：curl -L 跨域名跳转会剥离手工 Cookie，导致 PoW 通关失效。
+    """
+    if not CURL:
+        return 0, "", b"", "curl 不可用"
+    cmd = [CURL, "-sSi", "--compressed", "--max-time", str(int(timeout))]
+    if noproxy:
+        cmd += ["--noproxy", "*"]
+    elif proxy:
+        cmd += ["--proxy", proxy]
+    hdrs = browser_headers(u, referer, page_mode=True)
+    if cookie:
+        hdrs["Cookie"] = cookie
+    for k, v in hdrs.items():
+        cmd += ["-H", f"{k}: {v}"]
+    cmd += ["--", u]
+    try:
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           timeout=timeout + 8, creationflags=NO_WIN)
+        status, headers, body = _parse_http_step(r.stdout or b"")
+        return status, headers, body, r.stderr.decode("utf-8", "replace")
+    except Exception as e:
+        return 0, "", b"", str(e)
+
+
+def _fetch_with_pow(url, timeout=90, proxy=""):
+    """curl 单步抓取 + 本地 PoW 通关 + 手动跟随站群 301 重定向。
+    返回 (html, 说明, 最终URL)；空 html 时说明包含失败原因。
+
+    v1.3.4 实测修复（center.yyrlqucqp.cc / 海角站群）：
+      1) 源域返回 301 到轮换域名（center/pqguz.eqfqbksog.cc）；
+      2) 目标域返回 403 PoW 挑战页（hjv Cookie，SHA-256 前 3 位 000）；
+      3) 旧实现把 Cookie 记在源域且用 curl -L 跨域跳转，Cookie 被剥离 → 反复 403；
+      4) 现按「单步请求 → 手动跳转 → 当前域求解 PoW → 带 Cookie 重试当前域」闭环处理。
+    """
+    if not CURL:
+        return "", "", ""
+    cur = url
+    cookie = ""
+    pow_tries = {}
+    pow_note = ""
+    redirects = 0
+    timeouts = 0
+    steps = 0
+    last_err = ""
+    probe_timeout = min(15, timeout)
+    while steps < 10:
+        steps += 1
+        status, hdrs, body, cerr = _curl_step(cur, "", probe_timeout,
+                                              cookie=cookie, proxy=proxy)
+        text = body.decode("utf-8", "replace")
+        loc = _header_get(hdrs, "location")
+
+        # 1) 手动跟随重定向；跨域时清空旧 Cookie，由新域下发自身 PoW 挑战
+        if status in (301, 302, 303, 307, 308) and loc:
+            nxt = urljoin(cur, loc)
+            old_host = (urlparse(cur).netloc or "").lower().split(":")[0]
+            new_host = (urlparse(nxt).netloc or "").lower().split(":")[0]
+            if new_host != old_host:
+                cookie = ""
+                pow_tries.clear()
+                pow_note = ""
+            cur = nxt
+            redirects += 1
+            continue
+
+        # 2) PoW 挑战：本地秒解并带 Cookie 立即重试当前 URL
+        info = _pow_challenge_info(text)
+        if info:
+            ckey = ((urlparse(cur).netloc or "").lower().split(":")[0], info[1])
+            if pow_tries.get(ckey, 0) >= 2:
+                return "", "站点要求JS PoW验证，自动求解后仍被拦截", cur
+            pow_tries[ckey] = pow_tries.get(ckey, 0) + 1
+            solved = _pow_solve(text)
+            if not solved:
+                return "", "站点要求JS PoW验证，自动求解失败", cur
+            name, val = solved
+            host = (urlparse(cur).netloc or "").lower().split(":")[0]
+            cookie = f"{name}={val}"
+            pow_note = f"PoW自动通关({name}={val})"
+            POW_COOKIES[host] = cookie
+            continue
+
+        # 3) 成功拿到页面
+        if status == 200 and text.strip():
+            notes = [pow_note] if pow_note else []
+            if redirects:
+                notes.append(f"重定向{redirects}次→{urlparse(cur).netloc}")
+            return text, " ".join(notes) or "curl快速抓取", cur
+
+        # 4) CloudFront 偶发 0 字节挂起（curl 28）：换连接重试一次
+        if "curl: (28)" in cerr or "timed out" in cerr.lower():
+            timeouts += 1
+            if timeouts <= 2:
+                last_err = "连接超时，重试中"
+                continue
+            dstatus, _, dbody, derr = _curl_step(cur, "", min(8, probe_timeout),
+                                                 cookie=cookie, noproxy=True)
+            if dbody.strip() and not is_tls_blocked(derr):
+                return dbody.decode("utf-8", "replace"), "直连抓取成功", cur
+            return "", "网络出口无响应（代理与直连均超时）：请更换可用代理，或用浏览器另存 HTML 粘贴到②源码框", cur
+
+        # 5) TLS 握手/域名级阻断
+        if is_tls_blocked(cerr) and not text.strip():
+            dstatus, _, dbody, derr = _curl_step(cur, "", min(8, probe_timeout),
+                                                 cookie=cookie, noproxy=True)
+            if dbody.strip() and not is_tls_blocked(derr):
+                return dbody.decode("utf-8", "replace"), "直连抓取成功", cur
+            return "", TLS_BLOCK_HINT, cur
+
+        last_err = f"HTTP {status}" if status else (cerr.strip()[:160] or last_err)
+        break
+    return "", last_err or "页面抓取失败", cur
+
+
 def fetch_html(lp_path, url, timeout=90):
     """抓取页面 HTML。
 
-    v1.3.0 实测修正：部分站点（eh3wn.oixrsybq.cc）的 JS PoW 挑战叠加
-    Vue SSR 畸形 script，会让 Lightpanda 长时间挂起（最长 90s）或崩溃。
-    因此改为「curl 快速探测 + PoW 即时通关优先，Lightpanda 仅作 JS 渲染兜底」。
+    v1.3.4 实测修正：站群（center.yyrlqucqp.cc）采用「301 域名轮换 + PoW 挑战」，
+    优先走单步 curl + 本地 PoW 闭环（毫秒级完成），Lightpanda 仅作纯 JS 渲染兜底。
     """
     if not re.match(r"^https?://", url, re.I):
         return "", "仅支持 http(s) 页面地址"
     probe_timeout = min(15, timeout)
+    proxy = detect_proxy()
 
-    # 1) curl 快速探测：不执行 JS，但对 PoW 挑战可本地秒解、绝不卡死
-    if CURL:
-        try:
-            body, cerr, _ = _curl_probe_ex(url, "", probe_timeout)
-            text = body.decode("utf-8", "replace")
-            # v1.3.3：CONNECT 200 后 TLS 握手被 RST/EOF（SNI/Host 级域名阻断）时，
-            # 再直连对照一次；两者均阻断则立即给出明确诊断，不浪费 30s 跑 Lightpanda。
-            if is_tls_blocked(cerr) and not text.strip():
-                dbody, derr, _ = _curl_probe_ex(url, "", min(8, probe_timeout), noproxy=True)
-                dtext = dbody.decode("utf-8", "replace")
-                if dtext.strip() and not is_tls_blocked(derr):
-                    text = dtext
-                else:
-                    return "", TLS_BLOCK_HINT
-            if text.strip():
-                if _pow_challenge_info(text):
-                    solved = _pow_solve(text)
-                    host = (urlparse(url).netloc or "").lower().split(":")[0]
-                    if solved:
-                        name, val = solved
-                        POW_COOKIES[host] = f"{name}={val}"
-                        try:
-                            ok = _curl_bytes(url, "", probe_timeout).decode("utf-8", "replace")
-                            if ok.strip() and not _pow_challenge_info(ok):
-                                return ok, f"PoW自动通关({name}={val})"
-                        except Exception as e:
-                            POW_COOKIES.pop(host, None)
-                            return "", f"PoW求解成功但重取失败({name}={val}): {e}"
-                    return text, "站点要求JS PoW验证，自动求解失败"
-                # curl 已拿到能解出视频的完整页面时直接返回，跳过易卡死的 Lightpanda
-                if len(text.strip()) > 500 and "<html" in text.lower():
-                    try:
-                        if extract_videos(text, url):
-                            return text, "curl快速抓取"
-                    except Exception:
-                        pass
-        except Exception:
-            pass
+    # 1) curl 单步 + PoW 通关 + 手动跟随重定向（毫秒级，绝不卡死）
+    fast_html, fast_err, final_url = _fetch_with_pow(url, timeout, proxy)
+    if fast_html.strip():
+        LAST_FETCH_INFO[url] = {"final_url": final_url, "note": fast_err}
+        return fast_html, fast_err
+    if ("出口无响应" in fast_err or fast_err == TLS_BLOCK_HINT
+            or "自动求解" in fast_err or is_tls_blocked(fast_err)):
+        return "", fast_err
 
     # 2) Lightpanda JS 渲染兜底（超时收紧，避免长时间无响应）
     lp_timeout = min(30, timeout)
@@ -2282,8 +2402,9 @@ class App:
                         self.log(f"  从源码还原页面地址: {source_ref}")
                 else:
                     html, err = fetch_html(lp, page)
-                    source_ref = page
-                    if err and any(k in err for k in ("PoW", "失败", "超时", "兜底", "阻断")):
+                    # 站群 301 轮换域名后，用最终地址做 Referer/来源链接
+                    source_ref = (LAST_FETCH_INFO.get(page, {}).get("final_url") or page)
+                    if err and any(k in err for k in ("PoW", "失败", "超时", "兜底", "阻断", "通关", "重定向")):
                         self.log(f"  {err}")
                 if not html:
                     self.log(f"  失败: {err}")
@@ -2292,6 +2413,8 @@ class App:
                 title, og = extract_page_meta(html)
                 vids = extract_videos(html, source_ref)
                 pairs = select_video_variants(vids, source_ref, log=self.log)
+                if not pairs and any(k in html for k in ("付费视频解锁", "帖子付费解锁", "paidInfoError")):
+                    self.log("  页面视频需登录/付费解锁，源码中无播放地址（非识别程序故障）")
                 self.log(f"  发现 {len(pairs)} 个视频（原始 {len(vids)} 条），网页标题：{title[:36]}")
             self.msg_q.put(("url_result", page, bool(pairs)))
             for vi, (v, res_label, sel_default) in enumerate(pairs, 1):
