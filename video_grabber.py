@@ -51,7 +51,7 @@ SSL_CTX = ssl.create_default_context()
 SSL_CTX.check_hostname = False
 SSL_CTX.verify_mode = ssl.CERT_NONE
 
-APP_TITLE = "网页识别下载器(v1.3.4 测试版)"
+APP_TITLE = "网页识别下载器(v1.3.4)"
 # 站点 JS PoW 通关后获得的 Cookie，按 host 保存，供后续 m3u8/key 请求复用
 POW_COOKIES = {}
 # 记录最近一次页面抓取的最终 URL（站群 301 轮换域名时用于 Referer / 来源链接）
