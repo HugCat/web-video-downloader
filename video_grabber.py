@@ -51,7 +51,7 @@ SSL_CTX = ssl.create_default_context()
 SSL_CTX.check_hostname = False
 SSL_CTX.verify_mode = ssl.CERT_NONE
 
-APP_TITLE = "网页识别下载器(v1.3.3 测试版)"
+APP_TITLE = "网页识别下载器(v1.3.4 测试版)"
 # 站点 JS PoW 通关后获得的 Cookie，按 host 保存，供后续 m3u8/key 请求复用
 POW_COOKIES = {}
 # 记录最近一次页面抓取的最终 URL（站群 301 轮换域名时用于 Referer / 来源链接）
@@ -906,7 +906,7 @@ def _fetch_with_pow(url, timeout=90, proxy=""):
     timeouts = 0
     steps = 0
     last_err = ""
-    probe_timeout = min(15, timeout)
+    probe_timeout = min(10, timeout)
     while steps < 10:
         steps += 1
         status, hdrs, body, cerr = _curl_step(cur, "", probe_timeout,
@@ -951,13 +951,13 @@ def _fetch_with_pow(url, timeout=90, proxy=""):
                 notes.append(f"重定向{redirects}次→{urlparse(cur).netloc}")
             return text, " ".join(notes) or "curl快速抓取", cur
 
-        # 4) CloudFront 偶发 0 字节挂起（curl 28）：换连接重试一次
+        # 4) CloudFront 偶发 0 字节挂起（curl 28）：换连接重试一次，仍超时则直连对照并给出诊断
         if "curl: (28)" in cerr or "timed out" in cerr.lower():
             timeouts += 1
-            if timeouts <= 2:
+            if timeouts <= 1:
                 last_err = "连接超时，重试中"
                 continue
-            dstatus, _, dbody, derr = _curl_step(cur, "", min(8, probe_timeout),
+            dstatus, _, dbody, derr = _curl_step(cur, "", min(6, probe_timeout),
                                                  cookie=cookie, noproxy=True)
             if dbody.strip() and not is_tls_blocked(derr):
                 return dbody.decode("utf-8", "replace"), "直连抓取成功", cur
