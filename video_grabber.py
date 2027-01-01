@@ -51,11 +51,12 @@ SSL_CTX = ssl.create_default_context()
 SSL_CTX.check_hostname = False
 SSL_CTX.verify_mode = ssl.CERT_NONE
 
-APP_TITLE = "网页识别下载器(v1.3.4)"
+APP_TITLE = "网页识别下载器(v1.3.5)"
 # 站点 JS PoW 通关后获得的 Cookie，按 host 保存，供后续 m3u8/key 请求复用
 POW_COOKIES = {}
 # 记录最近一次页面抓取的最终 URL（站群 301 轮换域名时用于 Referer / 来源链接）
 LAST_FETCH_INFO = {}
+SCAN_WORKERS = 3                # 网址识别并发数（3 个网址同步分析）
 THUMB_MAX = (380, 440)          # 封面缩略图最大尺寸
 COVER_FIT = (400, 460)          # 界面预览框上限（显示时按此比例缩放，支持放大旧缓存）
 THUMB_DIRNAME = "thumbs"        # 缩略图缓存目录
@@ -121,7 +122,7 @@ def _pow_cookie_for(target):
         return ""
     if not host:
         return ""
-    for domain, cookie in POW_COOKIES.items():
+    for domain, cookie in list(POW_COOKIES.items()):
         if host == domain or host.endswith("." + domain):
             return cookie
     return ""
@@ -2363,79 +2364,107 @@ class App:
         self.log(f"重新识别 {len(failed)} 个失败网址…")
         self._start_scan_thread([(u, "") for u in failed], lp, append=True)
 
-    def _scan_worker(self, tasks, lp, append=False):
-        added = 0
-        for n, (page, pasted_html) in enumerate(tasks, 1):
-            label = "粘贴的网页源码" if pasted_html else page
-            self.log(f"扫描 {n}/{len(tasks)}: {label}")
-            # v1.3.0：粘贴源码框/剪贴板里如果是 ffdl: 载荷，走独立解析管线
-            # 注意：网页源码开头偶尔混入截断的 ffdl: 残段，含 HTML 标签时仍按网页解析
-            _stripped = pasted_html.strip() if pasted_html else ""
-            _is_html = bool(re.search(r"<!doctype|<html[\s>]|<head[\s>]", _stripped[:3000], re.I))
-            if pasted_html and HAS_FFDL and not _is_html and FFDL.FFDL_PREFIX_RE.match(_stripped):
-                res = FFDL.parse_ffdl(pasted_html)
-                title, og, source_ref = ("ffdl 解析结果", None, "")
-                if res["ok"]:
-                    pairs = [(u, "", True) for u in res["videos"]]
-                    self.log(f"  ffdl 解析成功（{res['kind']}）：{len(pairs)} 条视频链接")
-                else:
-                    diag = res.get("diag") or {}
-                    hint = ("高熵密文，需密钥或来源页面 JS 才能解密"
-                            if res["kind"] == "encrypted" else "未含可识别的视频链接")
-                    self.log(f"  ffdl 未能解出视频：{hint}"
-                             + (f"（熵={diag.get('entropy')}，长度={diag.get('length')}）" if diag else ""))
-                    if diag and diag.get("report"):
-                        self.log("  " + diag["report"].replace("\n", "\n  "))
-                    self.msg_q.put(("url_result", page, False))
-                    continue
+    def _scan_one(self, n, total, page, pasted_html, lp):
+        """分析单个网址/源码，返回 (ok, pairs, title, og, source_ref, metas)。
+        只在工作线程中调用，不直接修改 self.items；封面探测结果随返回值交给
+        _scan_worker 在锁内统一追加，保证多路并发时编号与列表一致。
+        """
+        pfx = f"[{n}] " if total > 1 else "  "
+        sublog = lambda s: self.log(pfx + s)
+        label = "粘贴的网页源码" if pasted_html else page
+        self.log(f"{pfx}扫描 {n}/{total}: {label}")
+        title, og, source_ref, metas = "", None, "", []
+        # v1.3.0：粘贴源码框/剪贴板里如果是 ffdl: 载荷，走独立解析管线
+        # 注意：网页源码开头偶尔混入截断的 ffdl: 残段，含 HTML 标签时仍按网页解析
+        _stripped = pasted_html.strip() if pasted_html else ""
+        _is_html = bool(re.search(r"<!doctype|<html[\s>]|<head[\s>]", _stripped[:3000], re.I))
+        if pasted_html and HAS_FFDL and not _is_html and FFDL.FFDL_PREFIX_RE.match(_stripped):
+            res = FFDL.parse_ffdl(pasted_html)
+            title, og, source_ref = ("ffdl 解析结果", None, "")
+            if res["ok"]:
+                pairs = [(u, "", True) for u in res["videos"]]
+                sublog(f"ffdl 解析成功（{res['kind']}）：{len(pairs)} 条视频链接")
             else:
-                if pasted_html:
-                    html = pasted_html
-                    err = "" if html else "源码为空"
-                    source_ref = page_source_url(html, "")
-                    self.log(f"  源码 {len(html)} 字符，来源：{source_ref or '未识别（按相对路径处理）'}")
-                elif is_local_source(page):
-                    html = load_local_html(page)
-                    err = "" if html else "本地 HTML 文件读取失败"
-                    source_ref = page_source_url(html, page)
-                    if source_ref != page:
-                        self.log(f"  从源码还原页面地址: {source_ref}")
-                else:
-                    html, err = fetch_html(lp, page)
-                    # 站群 301 轮换域名后，用最终地址做 Referer/来源链接
-                    source_ref = (LAST_FETCH_INFO.get(page, {}).get("final_url") or page)
-                    if err and any(k in err for k in ("PoW", "失败", "超时", "兜底", "阻断", "通关", "重定向")):
-                        self.log(f"  {err}")
-                if not html:
-                    self.log(f"  失败: {err}")
-                    self.msg_q.put(("url_result", page, False, err))
+                diag = res.get("diag") or {}
+                hint = ("高熵密文，需密钥或来源页面 JS 才能解密"
+                        if res["kind"] == "encrypted" else "未含可识别的视频链接")
+                sublog(f"ffdl 未能解出视频：{hint}"
+                       + (f"（熵={diag.get('entropy')}，长度={diag.get('length')}）" if diag else ""))
+                if diag and diag.get("report"):
+                    sublog("  " + diag["report"].replace("\n", "\n  "))
+                self.msg_q.put(("url_result", page, False))
+                return False, [], title, og, source_ref, []
+        else:
+            if pasted_html:
+                html = pasted_html
+                err = "" if html else "源码为空"
+                source_ref = page_source_url(html, "")
+                sublog(f"源码 {len(html)} 字符，来源：{source_ref or '未识别（按相对路径处理）'}")
+            elif is_local_source(page):
+                html = load_local_html(page)
+                err = "" if html else "本地 HTML 文件读取失败"
+                source_ref = page_source_url(html, page)
+                if source_ref != page:
+                    sublog(f"从源码还原页面地址: {source_ref}")
+            else:
+                html, err = fetch_html(lp, page)
+                # 站群 301 轮换域名后，用最终地址做 Referer/来源链接
+                source_ref = (LAST_FETCH_INFO.get(page, {}).get("final_url") or page)
+                if err and any(k in err for k in ("PoW", "失败", "超时", "兜底", "阻断", "通关", "重定向")):
+                    sublog(err)
+            if not html:
+                sublog(f"失败: {err}")
+                self.msg_q.put(("url_result", page, False, err))
+                return False, [], "", None, page, []
+            title, og = extract_page_meta(html)
+            vids = extract_videos(html, source_ref)
+            pairs = select_video_variants(vids, source_ref, log=sublog)
+            if not pairs and any(k in html for k in ("付费视频解锁", "帖子付费解锁", "paidInfoError")):
+                sublog("页面视频需登录/付费解锁，源码中无播放地址（非识别程序故障）")
+            sublog(f"发现 {len(pairs)} 个视频（原始 {len(vids)} 条），网页标题：{title[:36]}")
+        self.msg_q.put(("url_result", page, bool(pairs)))
+        for vi, (v, res_label, sel_default) in enumerate(pairs, 1):
+            tag = hashlib.md5(v.encode("utf-8")).hexdigest()[:12]
+            vt = title if len(pairs) == 1 else f"{title} [{vi}]"
+            sublog(f"探测封面 {vi}: {vt[:30]}" + (f"（{res_label}）" if res_label else ""))
+            metas.append(probe_video(v, source_ref, og, tag))
+        return True, pairs, title, og, source_ref, metas
+
+    def _scan_worker(self, tasks, lp, append=False):
+        """以最多 SCAN_WORKERS 路并行识别网址，完成后统一追加列表与封面元数据。"""
+        added = 0
+        lock = threading.Lock()
+        total = len(tasks)
+        self.log(f"开始识别 {total} 项（最多 {SCAN_WORKERS} 路并行）")
+        with ThreadPoolExecutor(max_workers=SCAN_WORKERS) as ex:
+            futs = [ex.submit(self._scan_one, n, total, page, src, lp)
+                    for n, (page, src) in enumerate(tasks, 1)]
+            for fut in as_completed(futs):
+                try:
+                    ok, pairs, title, og, source_ref, metas = fut.result()
+                except Exception as e:
+                    self.log(f"  扫描异常: {e}")
                     continue
-                title, og = extract_page_meta(html)
-                vids = extract_videos(html, source_ref)
-                pairs = select_video_variants(vids, source_ref, log=self.log)
-                if not pairs and any(k in html for k in ("付费视频解锁", "帖子付费解锁", "paidInfoError")):
-                    self.log("  页面视频需登录/付费解锁，源码中无播放地址（非识别程序故障）")
-                self.log(f"  发现 {len(pairs)} 个视频（原始 {len(vids)} 条），网页标题：{title[:36]}")
-            self.msg_q.put(("url_result", page, bool(pairs)))
-            for vi, (v, res_label, sel_default) in enumerate(pairs, 1):
-                tag = hashlib.md5(v.encode("utf-8")).hexdigest()[:12]
-                vt = title if len(pairs) == 1 else f"{title} [{vi}]"
-                it = {"url": v, "source": source_ref, "title": vt, "selected": sel_default,
-                      "resolution": res_label,
-                      "duration": 0, "duration_str": "--:--", "thumb": None,
-                      "tag": tag, "og": og, "fmt": "MP4",
-                      "status": "", "no": len(self.items) + 1}
-                self.items.append(it)
-                idx = len(self.items) - 1
-                self.msg_q.put(("refresh",))
-                # 探测封面与时长
-                self.log(f"  探测封面 {added+1}: {vt[:30]}"
-                         + (f"（{res_label}）" if res_label else ""))
-                dur, thumb = probe_video(v, source_ref, og, tag)
-                is_m3u8 = v.lower().split("?")[0].endswith(".m3u8")
-                fmt_label = "HLS→MP4" if is_m3u8 else ("MP4" if v.lower().split("?")[0].endswith(".mp4") else "转MP4")
-                self.msg_q.put(("meta", idx, dur, thumb, fmt_label))
-                added += 1
+                if not pairs:
+                    continue
+                with lock:
+                    for vi, (v, res_label, sel_default) in enumerate(pairs, 1):
+                        tag = hashlib.md5(v.encode("utf-8")).hexdigest()[:12]
+                        vt = title if len(pairs) == 1 else f"{title} [{vi}]"
+                        it = {"url": v, "source": source_ref, "title": vt, "selected": sel_default,
+                              "resolution": res_label,
+                              "duration": 0, "duration_str": "--:--", "thumb": None,
+                              "tag": tag, "og": og, "fmt": "MP4",
+                              "status": "", "no": len(self.items) + 1}
+                        self.items.append(it)
+                        idx = len(self.items) - 1
+                        self.msg_q.put(("refresh",))
+                        dur, thumb = metas[vi - 1]
+                        is_m3u8 = v.lower().split("?")[0].endswith(".m3u8")
+                        fmt_label = ("HLS→MP4" if is_m3u8 else
+                                     ("MP4" if v.lower().split("?")[0].endswith(".mp4") else "转MP4"))
+                        self.msg_q.put(("meta", idx, dur, thumb, fmt_label))
+                        added += 1
         if append:
             self.log(f"重新识别完成，新增 {added} 个视频，列表共 {len(self.items)} 个")
         else:
